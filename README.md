@@ -1,10 +1,14 @@
 # 朝暮 Paperly
 
-当前版本：**v1.0.0**
+![Version](https://img.shields.io/badge/version-1.0.0-4c8dff)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-一个轻量级 Windows 本地壁纸管理与自动轮换工具，基于 PySide6 开发。
-「朝暮」取"朝暮更替"之意——壁纸随时间自动轮换，桌面从清晨到日暮各有风景。
-界面采用深色配色 + 矢量线性图标（全部由 QPainter 绘制，不依赖任何外部图片素材）。
+**Windows 桌面壁纸管理与自动轮换工具** · [下载最新版](https://github.com/152296/Paperly/releases/latest)
+
+朝暮是一款面向 Windows 的本地壁纸管理器：统一管理本地图库，按时自动轮换，支持静态与动态壁纸、在线壁纸源、多显示器与托盘驻留。基于 Python 与 PySide6 构建。
+
+> 「朝暮」取朝暮更替之意——壁纸随时间轮换，桌面从清晨到日暮各有风景。
 
 ## 功能特性
 
