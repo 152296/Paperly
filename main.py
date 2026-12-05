@@ -13,6 +13,59 @@ import queue
 import json
 import base64
 import re
+import faulthandler
+import traceback
+
+# ============================================================
+# 崩溃日志：打包版没有控制台，异常必须落盘才能定位闪退
+# ============================================================
+CRASH_LOG_PATH = ""
+_CRASH_LOG = None
+
+
+def _setup_crash_logging():
+    """把未捕获异常和原生崩溃写入 %LOCALAPPDATA%\\Paperly\\logs\\crash.log"""
+    global CRASH_LOG_PATH, _CRASH_LOG
+    base = os.path.join(
+        os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+        "Paperly", "logs",
+    )
+    try:
+        os.makedirs(base, exist_ok=True)
+        path = os.path.join(base, "crash.log")
+        stream = open(path, "a", encoding="utf-8", buffering=1)
+    except Exception:
+        return
+    CRASH_LOG_PATH = path
+    _CRASH_LOG = stream
+    try:
+        faulthandler.enable(file=stream, all_threads=True)
+    except Exception:
+        pass
+
+    def hook(exc_type, exc, tb):
+        try:
+            stream.write(time.strftime("[%Y-%m-%d %H:%M:%S] 未捕获异常\n"))
+            traceback.print_exception(exc_type, exc, tb, file=stream)
+            stream.flush()
+        except Exception:
+            pass
+
+    sys.excepthook = hook
+
+
+def _log_startup(message):
+    """记录启动阶段信息，便于判断闪退发生在哪一步"""
+    if _CRASH_LOG is None:
+        return
+    try:
+        _CRASH_LOG.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + message + "\n")
+        _CRASH_LOG.flush()
+    except Exception:
+        pass
+
+
+_setup_crash_logging()
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -316,7 +369,12 @@ class SingleInstanceGuard(QObject):
         QLocalServer.removeServer(INSTANCE_NAME)
         self._server = QLocalServer(self)
         self._server.newConnection.connect(self._on_connection)
-        return bool(self._server.listen(INSTANCE_NAME))
+        if not self._server.listen(INSTANCE_NAME):
+            # 监听失败（安全软件拦截、管道异常等）不应让程序静默退出，
+            # 降级为不启用单实例保护，至少保证主界面能打开
+            _log_startup("单实例监听失败，本次启动跳过单实例保护")
+            self._server = None
+        return True
 
     def _on_connection(self):
         while self._server is not None and self._server.hasPendingConnections():
@@ -7565,14 +7623,21 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
 
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._show_window)
+        self._tray_notice_shown = False
         self.tray.show()
 
     def _on_tray_activated(self, reason):
-        if reason == QSystemTrayIcon.DoubleClick:
+        # 单击和双击都唤回窗口：只认双击会让习惯单击的用户以为程序打不开
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
             self._show_window()
 
     def _show_window(self):
-        self.showNormal()
+        # 最大化状态下收进托盘时保持最大化；只有最小化才需要还原
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
         self.raise_()
         self.activateWindow()
 
@@ -7739,14 +7804,18 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
         # 窗口宽度变化时不需要重建卡片，FlowLayout 会自动重新分行居中
 
     def closeEvent(self, event):
-        if self.engine.minimize_to_tray:
+        # 托盘不可用时不能隐藏窗口，否则程序失去入口，只能杀进程
+        if self.engine.minimize_to_tray and QSystemTrayIcon.isSystemTrayAvailable():
             event.ignore()
             self.preview.pause_video()
             self.hide()
-            self.tray.showMessage(
-                "朝暮 Paperly", "已最小化到系统托盘，右键托盘图标可操作",
-                QSystemTrayIcon.Information, 2000,
-            )
+            # 只在本次运行第一次收起时提示，避免每次关闭都弹通知
+            if not getattr(self, "_tray_notice_shown", False):
+                self._tray_notice_shown = True
+                self.tray.showMessage(
+                    "朝暮 Paperly", "已最小化到系统托盘，单击托盘图标可重新打开",
+                    QSystemTrayIcon.Information, 2000,
+                )
         else:
             event.accept()
             self._quit_app()
@@ -7756,8 +7825,35 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
 # 入口
 # ============================================================
 def main():
+    try:
+        return _run_main()
+    except Exception:
+        if _CRASH_LOG is not None:
+            try:
+                _CRASH_LOG.write(time.strftime("[%Y-%m-%d %H:%M:%S] 启动失败\n"))
+                traceback.print_exc(file=_CRASH_LOG)
+                _CRASH_LOG.flush()
+            except Exception:
+                pass
+        # 壁纸宿主由主程序自动拉起，崩溃时不要弹窗打扰用户
+        if "--wallpaper-host" not in sys.argv[1:]:
+            try:
+                QMessageBox.critical(
+                    None, "朝暮 Paperly 启动失败",
+                    "程序遇到错误，无法继续启动。\n\n"
+                    f"错误日志：{CRASH_LOG_PATH or '（日志目录不可写）'}")
+            except Exception:
+                pass
+        return 1
+
+
+def _run_main():
     if "--wallpaper-host" in sys.argv[1:]:
         return run_wallpaper_host()
+
+    _log_startup(
+        f"启动 v{APP_VERSION} frozen={bool(getattr(sys, 'frozen', False))} "
+        f"exe={sys.executable}")
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -7765,6 +7861,8 @@ def main():
 
     guard = SingleInstanceGuard()
     if not guard.acquire():
+        # 已有实例时静默退出是设计行为，但必须留痕，否则会被误判成闪退
+        _log_startup("已有实例在运行，本次启动退出并唤醒已有窗口")
         return 0
 
     font = QFont("Microsoft YaHei UI")

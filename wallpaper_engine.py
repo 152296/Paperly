@@ -32,8 +32,12 @@ def migrate_legacy():
     new_cfg = os.path.join(new_cfg_dir, 'config.json')
     old_cfg = os.path.join(old_cfg_dir, 'config.json')
     if os.path.exists(old_cfg) and not os.path.exists(new_cfg):
-        os.makedirs(new_cfg_dir, exist_ok=True)
-        shutil.copy2(old_cfg, new_cfg)
+        # 迁移失败（权限 / 磁盘问题）不应拖垮整个程序的启动
+        try:
+            os.makedirs(new_cfg_dir, exist_ok=True)
+            shutil.copy2(old_cfg, new_cfg)
+        except Exception:
+            pass
 
     # 2. 本地缓存（在线壁纸缩略图、视频预览帧、UI 资源）
     for sub in ('online_cache', 'video_thumbs', 'ui'):
