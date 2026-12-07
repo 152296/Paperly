@@ -9,11 +9,72 @@ import json
 import time
 import shutil
 import hashlib
+import base64
+import re
+import uuid
 import threading
 import urllib.request
 import urllib.parse
+import urllib.error
+import socket
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+# Windows DPAPI：自定义源 API Key 落盘前用当前用户凭据加密，不引入额外依赖
+_DPAPI_AVAILABLE = hasattr(ctypes, 'windll')
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ('cbData', ctypes.c_ulong),
+        ('pbData', ctypes.POINTER(ctypes.c_char)),
+    ]
+
+
+def _dpapi_protect(text: str) -> str:
+    if not text or not _DPAPI_AVAILABLE:
+        return ''
+    try:
+        raw = text.encode('utf-8')
+        buffer = ctypes.create_string_buffer(raw)
+        data_in = _DATA_BLOB(
+            len(raw), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+        data_out = _DATA_BLOB()
+        ok = ctypes.windll.crypt32.CryptProtectData(
+            ctypes.byref(data_in), ctypes.c_wchar_p('Paperly custom source'),
+            None, None, None, 0x1, ctypes.byref(data_out))
+        if not ok:
+            return ''
+        try:
+            blob = ctypes.string_at(data_out.pbData, data_out.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(data_out.pbData)
+        return base64.b64encode(blob).decode('ascii')
+    except Exception:
+        return ''
+
+
+def _dpapi_unprotect(token: str) -> str:
+    if not token or not _DPAPI_AVAILABLE:
+        return ''
+    try:
+        raw = base64.b64decode(token.encode('ascii'))
+        buffer = ctypes.create_string_buffer(raw)
+        data_in = _DATA_BLOB(
+            len(raw), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+        data_out = _DATA_BLOB()
+        ok = ctypes.windll.crypt32.CryptUnprotectData(
+            ctypes.byref(data_in), None, None, None, None, 0x1,
+            ctypes.byref(data_out))
+        if not ok:
+            return ''
+        try:
+            blob = ctypes.string_at(data_out.pbData, data_out.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(data_out.pbData)
+        return blob.decode('utf-8', 'ignore')
+    except Exception:
+        return ''
 
 # 品牌标识
 APP_DIR_NAME = 'Paperly'            # 配置 / 缓存目录名
@@ -182,6 +243,8 @@ class WallpaperEngine:
         # 偏好设置
         self.download_dir: str = ''          # 空 = 用第一个壁纸文件夹
         self.pixabay_api_key: str = os.environ.get('PIXABAY_API_KEY', '').strip()
+        # 用户自定义 API 壁纸源；Key 只在内存中保持明文，落盘时用 DPAPI 加密
+        self.custom_sources: list = []
         self.video_autoplay: bool = True     # 应用动态壁纸后自动播放
         self.pause_video_fullscreen: bool = True
         self.restore_video_on_start: bool = False
@@ -244,6 +307,20 @@ class WallpaperEngine:
                 raw_pixabay_key = data.get('pixabay_api_key')
                 if isinstance(raw_pixabay_key, str):
                     self.pixabay_api_key = raw_pixabay_key.strip()
+                raw_custom_sources = data.get('custom_sources')
+                self.custom_sources = []
+                if isinstance(raw_custom_sources, list):
+                    for raw_source in raw_custom_sources:
+                        if not isinstance(raw_source, dict):
+                            continue
+                        item = dict(raw_source)
+                        item['api_key'] = self._unprotect_secret(
+                            str(item.get('api_key') or ''))
+                        try:
+                            self.custom_sources.append(
+                                self.normalize_custom_source(item))
+                        except Exception:
+                            continue
                 self.video_autoplay = data.get('video_autoplay', True)
                 self.pause_video_fullscreen = data.get('pause_video_fullscreen', True)
                 self.restore_video_on_start = data.get('restore_video_on_start', False)
@@ -276,6 +353,12 @@ class WallpaperEngine:
 
     def save_config(self):
         """保存配置到JSON文件"""
+        saved_custom_sources = []
+        for source in self.custom_sources:
+            row = dict(source)
+            row['api_key'] = self._protect_secret(
+                str(row.get('api_key') or ''))
+            saved_custom_sources.append(row)
         data = {
             'folders': self.wallpaper_folders,
             'shuffle': self.shuffle,
@@ -298,6 +381,7 @@ class WallpaperEngine:
             'sidebar_hidden': self.sidebar_hidden,
             'download_dir': self.download_dir,
             'pixabay_api_key': self.pixabay_api_key,
+            'custom_sources': saved_custom_sources,
             'video_autoplay': self.video_autoplay,
             'pause_video_fullscreen': self.pause_video_fullscreen,
             'restore_video_on_start': self.restore_video_on_start,
@@ -316,6 +400,148 @@ class WallpaperEngine:
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
+
+    # ---------- 自定义 API 源 ----------
+
+    @staticmethod
+    def _protect_secret(text: str) -> str:
+        """用当前 Windows 用户的 DPAPI 加密 API Key；失败时保持明文兼容。"""
+        text = str(text or '')
+        if not text:
+            return ''
+        if text.startswith('dpapi:'):
+            return text
+        token = _dpapi_protect(text)
+        return 'dpapi:' + token if token else text
+
+    @staticmethod
+    def _unprotect_secret(text: str) -> str:
+        text = str(text or '')
+        if not text.startswith('dpapi:'):
+            return text
+        return _dpapi_unprotect(text[6:])
+
+    @staticmethod
+    def normalize_custom_source(raw: dict) -> dict:
+        """把 UI / 配置文件里的自定义源整理成固定结构。"""
+        raw = dict(raw or {})
+        url = str(raw.get('url') or '').strip()
+        if not url:
+            raise ValueError('缺少列表地址')
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ('http', 'https'):
+            raise ValueError('列表地址只支持 http / https')
+        name = str(raw.get('name') or '').strip()[:40]
+        if not name:
+            raise ValueError('缺少来源名称')
+        source_id = str(raw.get('id') or '').strip()
+        if not re.match(r'^custom_[a-z0-9]+$', source_id):
+            source_id = 'custom_' + uuid.uuid4().hex[:10]
+
+        kind = str(raw.get('kind') or 'api').lower()
+        if kind not in ('api', 'html', 'web'):
+            kind = 'api'
+        raw_selectors = raw.get('selectors')
+        if not isinstance(raw_selectors, dict):
+            raw_selectors = {}
+        selectors = {}
+        for key in ('item', 'title', 'author', 'image', 'link', 'full',
+                    'resolution', 'image_attr'):
+            selectors[key] = str(raw_selectors.get(key) or '').strip()[:300]
+
+        raw_fields = raw.get('fields')
+        if not isinstance(raw_fields, dict):
+            raw_fields = {}
+        fields = {}
+        for key, default in (
+                ('id', 'id'), ('title', 'title'), ('author', 'author'),
+                ('thumb', 'thumb'), ('full', 'url'), ('resolution', 'resolution')):
+            value = raw_fields.get(key, default)
+            fields[key] = str(value or '').strip()
+
+        raw_headers = raw.get('headers')
+        headers = {}
+        if isinstance(raw_headers, dict):
+            for key, value in list(raw_headers.items())[:40]:
+                key = str(key or '').strip()
+                value = str(value or '').strip()
+                if key and value:
+                    headers[key] = value
+
+        key_mode = str(raw.get('key_mode') or 'none').lower()
+        if key_mode not in ('none', 'query', 'header'):
+            key_mode = 'none'
+        key_name = str(raw.get('key_name') or '').strip()
+        if key_mode != 'none' and not key_name:
+            key_mode = 'none'
+
+        def _int(value, default, low, high):
+            try:
+                return max(low, min(high, int(value)))
+            except (TypeError, ValueError):
+                return default
+
+        return {
+            'id': source_id,
+            'name': name,
+            'kind': kind,
+            'icon': str(raw.get('icon') or 'globe'),
+            'url': url,
+            'method': 'GET',
+            'headers': headers,
+            'api_key': str(raw.get('api_key') or '').strip(),
+            'key_mode': key_mode,
+            'key_name': key_name,
+            'key_prefix': str(raw.get('key_prefix') or ''),
+            'list_path': str(raw.get('list_path') or '').strip(),
+            'fields': fields,
+            'selectors': selectors,
+            'filter_field': str(raw.get('filter_field') or '').strip(),
+            'filter_value': str(raw.get('filter_value') or '').strip(),
+            'count': _int(raw.get('count'), 24, 4, 48),
+            'referer': str(raw.get('referer') or '').strip(),
+            'cache_ttl': _int(raw.get('cache_ttl'), 6 * 3600, 300, 7 * 24 * 3600),
+        }
+
+    def get_custom_source(self, source_id: str):
+        for source in self.custom_sources:
+            if source.get('id') == source_id:
+                return source
+        return None
+
+    def save_custom_source(self, source: dict) -> dict:
+        normalized = self.normalize_custom_source(source)
+        for index, existing in enumerate(self.custom_sources):
+            if existing.get('id') == normalized['id']:
+                self.custom_sources[index] = normalized
+                break
+        else:
+            self.custom_sources.append(normalized)
+        self.save_config()
+        return normalized
+
+    def delete_custom_source(self, source_id: str) -> bool:
+        before = len(self.custom_sources)
+        self.custom_sources = [
+            source for source in self.custom_sources
+            if source.get('id') != source_id]
+        if len(self.custom_sources) == before:
+            return False
+        self.save_config()
+        return True
+
+    @staticmethod
+    def custom_source_cache_token(source: dict) -> str:
+        """配置变化（URL、字段、Key）后必须换缓存 key。"""
+        safe = {k: v for k, v in dict(source or {}).items()
+                if k not in ('api_key', 'name', 'id', 'icon')}
+        safe['key_hash'] = hashlib.md5(
+            str((source or {}).get('api_key') or '').encode('utf-8')
+        ).hexdigest()[:10]
+        return hashlib.md5(
+            json.dumps(safe, sort_keys=True, ensure_ascii=False,
+                       default=str).encode('utf-8')
+        ).hexdigest()[:12]
 
     # ---------- 显示命名 ----------
     def display_name(self, path):
@@ -897,6 +1123,788 @@ class WallpaperEngine:
                 json.dump(result, f, ensure_ascii=False)
         except Exception:
             pass
+        return result
+
+    # ---------- 在线壁纸：用户自定义 API 源 ----------
+
+    @staticmethod
+    def _json_path_value(obj, path: str):
+        """读取 data.items / urls.small / 0.id 这类简单路径。"""
+        if path is None:
+            return None
+        path = str(path).strip()
+        if not path:
+            return obj
+        current = obj
+        for part in path.replace('[', '.').replace(']', '.').split('.'):
+            part = part.strip()
+            if not part:
+                continue
+            if isinstance(current, dict):
+                current = current.get(part)
+            elif isinstance(current, (list, tuple)):
+                try:
+                    current = current[int(part)]
+                except (ValueError, IndexError):
+                    return None
+            else:
+                return None
+            if current is None:
+                return None
+        return current
+
+    @staticmethod
+    def _source_string(value) -> str:
+        if value is None:
+            return ''
+        if isinstance(value, (list, tuple)):
+            return ', '.join(
+                WallpaperEngine._source_string(v) for v in value if v is not None)
+        if isinstance(value, dict):
+            return ''
+        return str(value).strip()
+
+    @staticmethod
+    def _render_source_template(template: str, values: dict) -> str:
+        """替换 URL / 图片地址里的 {page}、{count}、{id} 等占位符。"""
+        text = str(template or '')
+        def replace(match):
+            key = match.group(1).strip()
+            return WallpaperEngine._source_string(values.get(key, ''))
+        return re.sub(r'\{([^{}]+)\}', replace, text)
+
+    @staticmethod
+    def _custom_field(item: dict, expr: str) -> str:
+        """字段映射：支持路径（urls.full）和拼接模板（.../{id}/1920/1080）。"""
+        expr = str(expr or '').strip()
+        if not expr:
+            return ''
+        if '{' in expr:
+            return WallpaperEngine._render_source_template(expr, item)
+        return WallpaperEngine._source_string(
+            WallpaperEngine._json_path_value(item, expr))
+
+    @staticmethod
+    def _custom_request_headers(source: dict) -> dict:
+        headers = {
+            'User-Agent': 'Paperly/1.0',
+            'Accept': 'application/json, text/plain, */*',
+        }
+        raw_headers = source.get('headers') or {}
+        if isinstance(raw_headers, dict):
+            for key, value in raw_headers.items():
+                key = str(key or '').strip()
+                value = str(value or '').strip()
+                if key and value:
+                    headers[key] = value
+        return headers
+
+    @staticmethod
+    def _custom_source_url(source: dict, page: int, count: int) -> tuple:
+        """生成请求 URL 并返回 (url, headers)，Key 支持 query/header 两种放法。"""
+        api_key = str(source.get('api_key') or '').strip()
+        url = WallpaperEngine._render_source_template(
+            source.get('url') or '',
+            {'page': page, 'count': count, 'api_key': api_key})
+        headers = WallpaperEngine._custom_request_headers(source)
+        key_mode = str(source.get('key_mode') or 'none')
+        key_name = str(source.get('key_name') or '').strip()
+        key_value = str(source.get('key_prefix') or '') + api_key
+        if key_mode == 'query' and key_name and api_key:
+            parts = urllib.parse.urlsplit(url)
+            query = [(k, v) for k, v in urllib.parse.parse_qsl(
+                parts.query, keep_blank_values=True) if k != key_name]
+            query.append((key_name, key_value))
+            url = urllib.parse.urlunsplit((
+                parts.scheme, parts.netloc, parts.path,
+                urllib.parse.urlencode(query), parts.fragment))
+        elif key_mode == 'header' and key_name and api_key:
+            headers[key_name] = key_value
+
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ('http', 'https'):
+            raise ValueError('自定义源地址只支持 http / https')
+        return url, headers
+
+    @staticmethod
+    def _fetch_custom_api_uncached(source: dict, count: int, page: int) -> list:
+        url, headers = WallpaperEngine._custom_source_url(source, page, count)
+        req = urllib.request.Request(url, headers=headers, method='GET')
+        max_bytes = 8 * 1024 * 1024
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw = resp.read(max_bytes + 1)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise ValueError('接口返回 HTTP 401：API Key 无效或缺失') from exc
+            if exc.code == 403:
+                raise ValueError(
+                    '接口返回 HTTP 403：Key 无权限，或需要 Referer / 请求头') from exc
+            if exc.code == 429:
+                raise ValueError('接口返回 HTTP 429：请求太频繁，请稍后再试') from exc
+            raise ValueError(f'接口返回 HTTP {exc.code}') from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise ValueError('接口请求超时（25 秒）') from exc
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, 'reason', exc)
+            raise ValueError(f'无法连接接口：{reason}') from exc
+        if len(raw) > max_bytes:
+            raise ValueError('接口返回内容超过 8MB')
+        try:
+            payload = json.loads(raw.decode('utf-8', 'ignore'))
+        except Exception as exc:
+            raise ValueError('接口没有返回有效 JSON') from exc
+
+        list_path = str(source.get('list_path') or '').strip()
+        node = (WallpaperEngine._json_path_value(payload, list_path)
+                if list_path else payload)
+        if isinstance(node, dict):
+            node = [node]
+        if not isinstance(node, list):
+            raise ValueError('列表路径没有指向 JSON 数组')
+
+        fields = source.get('fields') or {}
+        source_name = str(source.get('name') or '自定义源')
+        filter_field = str(source.get('filter_field') or '').strip()
+        filter_value = str(source.get('filter_value') or '').strip()
+        referer = str(source.get('referer') or '').strip()
+        result = []
+        seen = set()
+        for item in node:
+            if not isinstance(item, dict):
+                continue
+            if filter_field and filter_value:
+                actual = WallpaperEngine._source_string(
+                    WallpaperEngine._json_path_value(item, filter_field))
+                if actual.lower() != filter_value.lower():
+                    continue
+
+            full = WallpaperEngine._custom_field(item, fields.get('full', ''))
+            if not full:
+                for fallback in ('url', 'image', 'full', 'hdurl', 'download_url'):
+                    full = WallpaperEngine._custom_field(item, fallback)
+                    if full:
+                        break
+            if not full.startswith(('http://', 'https://')):
+                continue
+
+            thumb = WallpaperEngine._custom_field(item, fields.get('thumb', ''))
+            if not thumb.startswith(('http://', 'https://')):
+                thumb = full
+
+            title = WallpaperEngine._custom_field(item, fields.get('title', ''))
+            if not title:
+                title = source_name
+            author = WallpaperEngine._custom_field(item, fields.get('author', ''))
+            if not author:
+                author = source_name
+            resolution = WallpaperEngine._custom_field(
+                item, fields.get('resolution', ''))
+            if not resolution:
+                width = (WallpaperEngine._custom_field(item, 'width')
+                         or WallpaperEngine._custom_field(item, 'imageWidth'))
+                height = (WallpaperEngine._custom_field(item, 'height')
+                          or WallpaperEngine._custom_field(item, 'imageHeight'))
+                if width and height:
+                    resolution = f'{width}x{height}'
+
+            uid = WallpaperEngine._custom_field(item, fields.get('id', ''))
+            if not uid:
+                uid = hashlib.md5(full.encode('utf-8')).hexdigest()[:12]
+            if uid in seen:
+                continue
+            seen.add(uid)
+            result.append({
+                'id': uid,
+                'title': title,
+                'author': author,
+                'resolution': resolution,
+                'thumb': thumb,
+                'full': full,
+                'source': str(source.get('id') or 'custom'),
+                'referer': referer,
+            })
+            if len(result) >= count:
+                break
+        if not result:
+            raise ValueError('接口返回 0 张可用图片，请检查字段映射或筛选条件')
+        return result
+
+    # ---------- 在线壁纸：普通 HTML / 网页选择器 ----------
+
+    @staticmethod
+    def custom_source_cache_path(source: dict, page: int, count: int) -> str:
+        source = WallpaperEngine.normalize_custom_source(source)
+        token = WallpaperEngine.custom_source_cache_token(source)
+        return WallpaperEngine._cache_path(
+            f"custom_{source['id']}_{token}_{int(page)}_{int(count)}")
+
+    @staticmethod
+    def read_custom_source_cache(source: dict, page: int, count: int,
+                                 ttl: float = None, stale: bool = False):
+        source = WallpaperEngine.normalize_custom_source(source)
+        if ttl is None:
+            ttl = float(source.get('cache_ttl') or 6 * 3600)
+        if stale:
+            ttl = 30 * 24 * 3600
+        return WallpaperEngine._read_cache(
+            WallpaperEngine.custom_source_cache_path(source, page, count),
+            float(ttl))
+
+    @staticmethod
+    def write_custom_source_cache(source: dict, page: int, count: int,
+                                  items: list):
+        if not items:
+            return
+        WallpaperEngine._write_cache(
+            WallpaperEngine.custom_source_cache_path(source, page, count),
+            items)
+
+    @staticmethod
+    def _html_decode(raw: bytes, content_type: str = '') -> str:
+        charset = ''
+        match = re.search(r'charset\s*=\s*["\']?([\w-]+)', content_type or '',
+                          re.I)
+        if match:
+            charset = match.group(1)
+        if not charset:
+            match = re.search(br'<meta[^>]+charset\s*=\s*["\']?([\w-]+)',
+                              raw[:8192], re.I)
+            if match:
+                charset = match.group(1).decode('ascii', 'ignore')
+        for encoding in (charset, 'utf-8', 'gb18030'):
+            if not encoding:
+                continue
+            try:
+                return raw.decode(encoding)
+            except (LookupError, UnicodeDecodeError):
+                continue
+        return raw.decode('utf-8', 'ignore')
+
+    @staticmethod
+    def _html_srcset_best(value: str) -> str:
+        """从 srcset 里挑尺寸最大的候选，而不是永远取第一张。"""
+        best_url = ''
+        best_score = -1.0
+        for part in str(value or '').split(','):
+            bits = part.strip().split()
+            if not bits:
+                continue
+            url = bits[0].strip()
+            if not url:
+                continue
+            score = 1.0
+            for descriptor in bits[1:]:
+                try:
+                    if descriptor.lower().endswith('w'):
+                        score = float(descriptor[:-1])
+                    elif descriptor.lower().endswith('x'):
+                        score = float(descriptor[:-1]) * 1000
+                except ValueError:
+                    pass
+            if score >= best_score:
+                best_score = score
+                best_url = url
+        return best_url
+
+    @staticmethod
+    def _html_tag_image(tag, image_attr: str = '') -> str:
+        """从一个 Tag 里取图片地址：兼顾 src / data-src / srcset / 背景图。"""
+        if tag is None:
+            return ''
+        attrs = []
+        if image_attr:
+            attrs.append(image_attr)
+        # 懒加载页面常把占位图放在 src，真实地址放在 data-src，
+        # 所以必须先看 data-*，否则会抓到 blank.gif。
+        attrs.extend([
+            'data-src', 'data-original', 'data-lazy-src',
+            'data-full', 'data-image', 'data-url',
+            'src', 'href',
+        ])
+        for attr in dict.fromkeys(attrs):
+            value = tag.get(attr)
+            if not value:
+                continue
+            if attr in ('srcset', 'data-srcset'):
+                value = WallpaperEngine._html_srcset_best(value)
+            if value:
+                return str(value).strip()
+        for attr in ('srcset', 'data-srcset'):
+            value = tag.get(attr)
+            if value:
+                url = WallpaperEngine._html_srcset_best(value)
+                if url:
+                    return url
+        style = str(tag.get('style') or '')
+        match = re.search(r'url\(\s*["\']?([^"\')]+)["\']?\s*\)', style, re.I)
+        if match:
+            return match.group(1).strip()
+        return ''
+
+    @staticmethod
+    def _html_item_image(item, image_selector: str = '',
+                         image_attr: str = '') -> str:
+        node = None
+        if image_selector:
+            try:
+                node = item.select_one(image_selector)
+            except Exception as exc:
+                raise ValueError(f'图片选择器语法错误：{exc}') from exc
+        if node is None:
+            if getattr(item, 'name', '') == 'img':
+                node = item
+            else:
+                node = item.find('img')
+        value = WallpaperEngine._html_tag_image(node, image_attr)
+        if value:
+            return value
+        # <picture><source srcset=...> 以及背景图容器
+        for source in item.find_all(['source', 'picture']):
+            value = WallpaperEngine._html_tag_image(source, image_attr)
+            if value:
+                return value
+        if getattr(item, 'name', '') == 'a':
+            return WallpaperEngine._html_tag_image(item, image_attr)
+        return ''
+
+    @staticmethod
+    def _html_item_text(node) -> str:
+        if node is None:
+            return ''
+        for attr in ('title', 'alt', 'aria-label'):
+            value = node.get(attr)
+            if value:
+                value = re.sub(r'\s+', ' ', str(value)).strip()
+                if value:
+                    return value
+        text = re.sub(r'\s+', ' ', node.get_text(' ', strip=True)).strip()
+        return text[:120]
+
+    @staticmethod
+    def _html_item_resolution(item, image_node, selector: str = '') -> str:
+        node = None
+        if selector:
+            try:
+                node = item.select_one(selector)
+            except Exception as exc:
+                raise ValueError(f'分辨率选择器语法错误：{exc}') from exc
+        text = WallpaperEngine._html_item_text(node) if node is not None else ''
+        match = re.search(r'(\d{3,5})\s*[x×]\s*(\d{3,5})', text)
+        if match:
+            return f'{match.group(1)}x{match.group(2)}'
+        if image_node is not None:
+            width = image_node.get('width') or item.get('data-width')
+            height = image_node.get('height') or item.get('data-height')
+            try:
+                if int(width) >= 100 and int(height) >= 100:
+                    return f'{int(width)}x{int(height)}'
+            except (TypeError, ValueError):
+                pass
+        return ''
+
+    @staticmethod
+    def suggest_custom_selectors(source: dict, html_text: str,
+                                base_url: str = '') -> dict:
+        """从页面结构里猜一组 CSS 选择器，减少用户手写 CSS。
+
+        思路：图片所在的父级通常就是重复卡片；只保留能匹配到 2–60 个、
+        每个匹配项都含图片、且平均图片数接近 1 的候选，避免把整个网格
+        当成一张卡片。识别失败时退回「每张图片就是一项」，仍然可用。
+        """
+        from bs4 import BeautifulSoup
+        from soupsieve import escape as css_escape
+
+        source = WallpaperEngine.normalize_custom_source(source)
+        soup = BeautifulSoup(html_text or '', 'html.parser')
+
+        def _image_value(tag):
+            for attr in ('data-src', 'data-original', 'data-lazy-src',
+                         'data-full', 'data-image', 'data-url', 'src', 'href'):
+                value = tag.get(attr)
+                if value:
+                    return str(value).strip()
+            for attr in ('srcset', 'data-srcset'):
+                value = tag.get(attr)
+                if value:
+                    return str(value).strip()
+            return ''
+
+        def _selector_for(node):
+            if node is None or node.name in ('html', 'body', '[document]'):
+                return ''
+            node_id = str(node.get('id') or '').strip()
+            if (node_id and len(node_id) <= 50
+                    and not re.search(r'\d{4,}', node_id)):
+                return '#' + css_escape(node_id)
+            classes = [str(c) for c in (node.get('class') or []) if c]
+            stable = []
+            for cls in classes:
+                low = cls.lower()
+                if len(cls) > 60 or re.search(r'\d{4,}', cls):
+                    continue
+                if low in ('row', 'container', 'active', 'loaded', 'show',
+                           'hidden', 'clearfix'):
+                    continue
+                if re.match(
+                        r'^(col|row|g-|m[trblxy]?-|p[trblxy]?-|w-|h-|text-|'
+                        r'd-|flex-|justify-|align-|order-|border-|rounded-|'
+                        r'shadow-|bg-)', low):
+                    continue
+                if low.startswith(('is-', 'has-', 'js-', 'css-', 'svelte-',
+                                   'ng-')):
+                    continue
+                stable.append(cls)
+            stable.sort(key=lambda c: 0 if re.search(
+                r'(card|item|tile|thumb|wallpaper|post|photo|entry|grid|'
+                r'list|media|figure)', c, re.I) else 1)
+            if stable:
+                return node.name + ''.join(
+                    '.' + css_escape(c) for c in stable[:2])
+            return node.name
+
+        def _select(selector):
+            try:
+                return soup.select(selector)
+            except Exception:
+                return []
+
+        images = [img for img in soup.find_all('img') if _image_value(img)]
+        if not images:
+            raise ValueError(
+                '页面里没有找到图片，可能是 JavaScript 动态加载；'
+                '请选择「网页（需要登录 / JavaScript）」再读取当前页面')
+
+        candidates = []
+        for img in images:
+            node = img
+            for depth in range(1, 6):
+                node = node.parent
+                if node is None or node.name in ('html', 'body', '[document]'):
+                    break
+                selector = _selector_for(node)
+                if not selector:
+                    continue
+                matches = _select(selector)
+                if not (2 <= len(matches) <= 60):
+                    continue
+                with_image = [
+                    m for m in matches
+                    if m.name == 'img' or m.find('img') is not None]
+                if len(with_image) < max(2, int(len(matches) * 0.7)):
+                    continue
+                total_images = sum(
+                    1 for m in with_image
+                    for _ in (m.find_all('img') if m.name != 'img' else [m]))
+                average = total_images / max(1, len(with_image))
+                # 父级/网格会把很多图片包在一起，平均图片数会很高。
+                if average > 2.4:
+                    continue
+                score = len(with_image) * 8.0
+                score -= abs(len(with_image) - 12) * 0.4
+                score += (6 - depth) * 1.5
+                if re.search(
+                        r'(card|item|tile|thumb|wallpaper|post|photo|entry|'
+                        r'grid|list|media|figure)', selector, re.I):
+                    score += 8
+                if (node.name in ('div', 'li', 'a', 'section', 'article')
+                        and not node.get('class') and not node.get('id')):
+                    score -= 12
+                candidates.append((score, selector, node))
+
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            item_selector = candidates[0][1]
+            matched = _select(item_selector)
+        else:
+            item_selector = 'img'
+            matched = images[:48]
+
+        title_selector = ''
+        first = matched[0] if matched else None
+        if first is not None:
+            for pattern in ('h1', 'h2', 'h3', 'h4', 'figcaption', '.title',
+                            '.caption', '[class*="title"]',
+                            '[class*="caption"]', '[class*="name"]', 'a[title]'):
+                try:
+                    nodes = first.select(pattern)
+                except Exception:
+                    continue
+                for node in nodes:
+                    text = WallpaperEngine._html_item_text(node)
+                    if 2 <= len(text) <= 80:
+                        title_selector = _selector_for(node) or pattern
+                        break
+                if title_selector:
+                    break
+
+        page_title = ''
+        try:
+            page_title = re.sub(r'\s+', ' ', soup.title.get_text(' ', strip=True))
+        except Exception:
+            page_title = ''
+        if not page_title:
+            try:
+                page_title = (urllib.parse.urlsplit(base_url or source.get('url') or '')
+                              .hostname or '')
+            except Exception:
+                page_title = ''
+        suggested_name = page_title.strip()[:40] or '自定义网页源'
+        count = max(4, min(24, len(matched) or 24))
+        return {
+            'selectors': {
+                'item': item_selector,
+                'title': title_selector,
+                'author': '',
+                'image': 'img',
+                'link': 'a' if first is not None and first.find('a') else '',
+                'full': '',
+                'resolution': '',
+                'image_attr': '',
+            },
+            'name': suggested_name,
+            'count': count,
+            'matches': len(matched),
+            'page_title': page_title.strip()[:120],
+        }
+
+    @staticmethod
+    def parse_custom_html(source: dict, html_text: str, base_url: str,
+                         count: int = None) -> list:
+        """用 CSS 选择器从静态 HTML 或 WebEngine 渲染后的 HTML 里取图。"""
+        from bs4 import BeautifulSoup
+
+        source = WallpaperEngine.normalize_custom_source(source)
+        count = max(4, min(48, int(count or source.get('count') or 24)))
+        selectors = source.get('selectors') or {}
+        item_selector = str(selectors.get('item') or '').strip()
+        if not item_selector:
+            raise ValueError('请填写「列表项选择器」')
+        try:
+            soup = BeautifulSoup(html_text or '', 'html.parser')
+            nodes = soup.select(item_selector)
+        except Exception as exc:
+            raise ValueError(f'列表项选择器语法错误：{exc}') from exc
+        if not nodes:
+            raise ValueError('没有匹配到列表项，请检查列表项选择器')
+
+        title_selector = str(selectors.get('title') or '').strip()
+        author_selector = str(selectors.get('author') or '').strip()
+        image_selector = str(selectors.get('image') or '').strip()
+        link_selector = str(selectors.get('link') or '').strip()
+        full_selector = str(selectors.get('full') or '').strip()
+        resolution_selector = str(selectors.get('resolution') or '').strip()
+        image_attr = str(selectors.get('image_attr') or '').strip()
+        referer = str(source.get('referer') or '').strip()
+        source_name = str(source.get('name') or '自定义网页源')
+        result = []
+        seen = set()
+
+        def _abs(url):
+            url = str(url or '').strip()
+            if not url:
+                return ''
+            if url.startswith('//'):
+                return 'https:' + url
+            if url.startswith(('http://', 'https://')):
+                return url
+            if url.startswith(('data:', 'javascript:', '#')):
+                return ''
+            return urllib.parse.urljoin(base_url or '', url)
+
+        for item in nodes:
+            if not isinstance(getattr(item, 'name', ''), str):
+                continue
+            try:
+                image_value = WallpaperEngine._html_item_image(
+                    item, image_selector, image_attr)
+            except ValueError:
+                raise
+            image_url = _abs(image_value)
+
+            full_url = image_url
+            if full_selector:
+                try:
+                    full_node = item.select_one(full_selector)
+                except Exception as exc:
+                    raise ValueError(f'原图选择器语法错误：{exc}') from exc
+                if full_node is not None:
+                    full_url = _abs(WallpaperEngine._html_tag_image(
+                        full_node, image_attr)) or full_url
+            if not full_url and link_selector:
+                try:
+                    link_node = item.select_one(link_selector)
+                except Exception as exc:
+                    raise ValueError(f'详情链接选择器语法错误：{exc}') from exc
+                if link_node is not None:
+                    href = _abs(link_node.get('href') or '')
+                    if re.search(r'\.(?:jpe?g|png|webp|gif|bmp|avif)(?:\?|$)',
+                                 href, re.I):
+                        full_url = href
+            if not full_url.startswith(('http://', 'https://')):
+                continue
+
+            title_node = item
+            if title_selector:
+                try:
+                    title_node = item.select_one(title_selector)
+                except Exception as exc:
+                    raise ValueError(f'标题选择器语法错误：{exc}') from exc
+            title = WallpaperEngine._html_item_text(title_node) or source_name
+            author_node = None
+            if author_selector:
+                try:
+                    author_node = item.select_one(author_selector)
+                except Exception as exc:
+                    raise ValueError(f'作者选择器语法错误：{exc}') from exc
+            author = WallpaperEngine._html_item_text(author_node) or source_name
+            resolution = WallpaperEngine._html_item_resolution(
+                item, item.find('img'), resolution_selector)
+            thumb = image_url or full_url
+            uid = (item.get('data-id') or item.get('id')
+                   or hashlib.md5(full_url.encode('utf-8')).hexdigest()[:12])
+            uid = str(uid)[:80]
+            if uid in seen:
+                continue
+            seen.add(uid)
+            result.append({
+                'id': uid,
+                'title': title,
+                'author': author,
+                'resolution': resolution,
+                'thumb': thumb,
+                'full': full_url,
+                'source': str(source.get('id') or 'custom'),
+                'referer': referer,
+            })
+            if len(result) >= count:
+                break
+        if not result:
+            raise ValueError('页面里没有解析到图片，请检查图片选择器和原图选择器')
+        return result
+
+    @staticmethod
+    def _fetch_custom_html_document(source: dict, page: int = 1):
+        """抓取 HTML 原文，返回 (text, final_url)；供解析和自动识别共用。"""
+        count = int(source.get('count') or 24)
+        url, headers = WallpaperEngine._custom_source_url(source, page, count)
+        headers.setdefault('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+        headers.setdefault('Accept', 'text/html,application/xhtml+xml')
+        req = urllib.request.Request(url, headers=headers, method='GET')
+        max_bytes = 12 * 1024 * 1024
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw = resp.read(max_bytes + 1)
+                content_type = resp.headers.get('Content-Type', '')
+                final_url = resp.geturl() or url
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise ValueError('网页返回 HTTP 401：需要登录或 Key 无效') from exc
+            if exc.code == 403:
+                raise ValueError('网页返回 HTTP 403：可能需要 Referer / 请求头') from exc
+            if exc.code == 429:
+                raise ValueError('网页返回 HTTP 429：请求太频繁') from exc
+            raise ValueError(f'网页返回 HTTP {exc.code}') from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise ValueError('网页请求超时（25 秒）') from exc
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, 'reason', exc)
+            raise ValueError(f'无法连接网页：{reason}') from exc
+        if len(raw) > max_bytes:
+            raise ValueError('网页内容超过 12MB')
+        return WallpaperEngine._html_decode(raw, content_type), final_url
+
+    @staticmethod
+    def fetch_custom_html_page(source: dict, page: int = 1):
+        """供设置窗口自动识别使用：抓页面但不解析。"""
+        source = WallpaperEngine.normalize_custom_source(source)
+        return WallpaperEngine._fetch_custom_html_document(
+            source, max(1, int(page)))
+
+    @staticmethod
+    def _fetch_custom_html_uncached(source: dict, count: int, page: int) -> list:
+        text, final_url = WallpaperEngine._fetch_custom_html_document(source, page)
+        return WallpaperEngine.parse_custom_html(
+            source, text, final_url, count=count)
+
+    @staticmethod
+    def fetch_custom_html_list(source: dict, count: int = None, page: int = 1,
+                               ttl: float = None, use_cache: bool = True) -> list:
+        """普通 HTML 网页源：抓页面 + CSS 选择器解析，带缓存兜底。"""
+        source = WallpaperEngine.normalize_custom_source(source)
+        count = max(4, min(48, int(count or source.get('count') or 24)))
+        page = max(1, int(page))
+        ttl = float(source.get('cache_ttl') if ttl is None else ttl)
+        cached = None
+        stale = None
+        if use_cache:
+            cached = WallpaperEngine.read_custom_source_cache(
+                source, page, count, ttl=ttl)
+            if cached:
+                return cached
+            stale = WallpaperEngine.read_custom_source_cache(
+                source, page, count, stale=True)
+        try:
+            result = WallpaperEngine._fetch_custom_html_uncached(
+                source, count, page)
+        except Exception:
+            if stale:
+                return stale
+            raise
+        if result and use_cache:
+            WallpaperEngine.write_custom_source_cache(source, page, count, result)
+        return result
+
+    @staticmethod
+    def fetch_custom_web_list(source: dict, html_text: str, base_url: str,
+                              count: int = None, page: int = 1,
+                              use_cache: bool = False,
+                              cookie: str = '') -> list:
+        """WebEngine 已渲染的 HTML：先读缓存，否则解析并写缓存。"""
+        source = WallpaperEngine.normalize_custom_source(source)
+        count = max(4, min(48, int(count or source.get('count') or 24)))
+        if use_cache:
+            cached = WallpaperEngine.read_custom_source_cache(
+                source, page, count)
+            if cached:
+                return cached
+        result = WallpaperEngine.parse_custom_html(
+            source, html_text, base_url, count=count)
+        cookie = str(cookie or '').strip()
+        if cookie:
+            for item in result:
+                item['cookie'] = cookie
+        if result and use_cache:
+            WallpaperEngine.write_custom_source_cache(source, page, count, result)
+        return result
+
+    @staticmethod
+    def fetch_custom_api_list(source: dict, count: int = None, page: int = 1,
+                              ttl: float = None, use_cache: bool = True) -> list:
+        """通用 REST/JSON 自定义 API 源，带磁盘缓存和旧缓存兜底。"""
+        source = WallpaperEngine.normalize_custom_source(source)
+        count = max(4, min(48, int(count or source.get('count') or 24)))
+        page = max(1, int(page))
+        ttl = float(source.get('cache_ttl') if ttl is None else ttl)
+        token = WallpaperEngine.custom_source_cache_token(source)
+        cache_path = WallpaperEngine._cache_path(
+            f"custom_{source['id']}_{token}_{page}_{count}")
+        cached = None
+        stale = None
+        if use_cache:
+            cached = WallpaperEngine._read_cache(cache_path, ttl)
+            if cached:
+                return cached
+            stale = WallpaperEngine._read_cache(cache_path, 30 * 24 * 3600)
+        try:
+            result = WallpaperEngine._fetch_custom_api_uncached(
+                source, count, page)
+        except Exception:
+            if stale:
+                return stale
+            raise
+        if result and use_cache:
+            WallpaperEngine._write_cache(cache_path, result)
         return result
 
     # ---------- 在线壁纸：必应每日 ----------

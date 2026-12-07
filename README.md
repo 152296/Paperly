@@ -1,10 +1,10 @@
 # 朝暮 Paperly
 
-![Version](https://img.shields.io/badge/version-1.0.0-4c8dff)
+![Version](https://img.shields.io/badge/version-1.1.0-4c8dff)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-**Windows 桌面壁纸管理与自动轮换工具** · [下载最新版](https://github.com/152296/Paperly/releases/latest)
+**Windows 桌面壁纸管理与自动轮换工具** · [下载最新版](https://github.com/152296/Paperly/releases/latest) · [更新日志](CHANGELOG.md)
 
 朝暮是一款面向 Windows 的本地壁纸管理器：统一管理本地图库，按时自动轮换，支持静态与动态壁纸、在线壁纸源、多显示器与托盘驻留。基于 Python 与 PySide6 构建。
 
@@ -35,7 +35,7 @@
 - **常规**：开机自动启动、关闭窗口时最小化到托盘
 - **壁纸**：应用动态壁纸后自动播放、全屏应用时自动暂停、启动时恢复上次动态壁纸、壁纸列表排序（名称 / 修改时间）
 - **下载**：在线壁纸保存目录，可自由选择、打开或恢复默认；选择新目录时自动加入壁纸库
-- **在线来源**：填写 Pixabay API Key（只存本机 `config.json`，不填则 Pixabay 源显示未配置）；Wallhaven 无需 Key
+- **在线来源**：填写 Pixabay API Key（只存本机 `config.json`，不填则 Pixabay 源显示未配置）；Wallhaven 无需 Key；**自定义壁纸源**可添加标准 REST / JSON 接口、普通 HTML 网页，或需要登录 / JavaScript 的网页，不用写代码
 - **存储**：显示视频预览帧与在线缩略图缓存占用，一键清理
 - **关于**：版本号、配置文件位置、打开配置目录、版权说明
 - 所有开关即改即生效并自动保存，不需要点确定
@@ -71,6 +71,15 @@
 - **Deepin 精选**：deepin / UOS 的 26 张精选，缩略图走 CDN 压缩小图（约 7 KB/张），点预览或下载时才取原图
 - **Wallhaven 热门**：官方 API 的 SFW 热门榜，16:9、2560×1440 以上，一页 24 张；无需 Key，但需要能访问 `wallhaven.cc`
 - **Pixabay 精选**：官方 API 的横向编辑精选，最小 1920×1080，一页 24 张；需要免费 API Key，默认 Key 的原图多为 1280 长边，账号获得 full API 权限后会优先取 1920 原图
+- **自定义壁纸源**：在「设置 → 下载与来源 → 自定义壁纸源」里选择来源类型并填写地址，保存后立即出现在侧栏「壁纸源」，不用改代码、不用重启。编辑器顶部有编号引导，按 1→2→3→4 走即可：
+  - **API（JSON 接口）**：粘贴列表地址 → 填「原图」字段 → 测试连接 → 保存；多数接口只需要地址和原图字段，其余可留空。内置 **Lorem Picsum（免 Key）**、**Pixabay 关键词**、**NASA APOD（需免费 Key）** 三个模板
+  - **网页（普通 HTML）**：粘贴列表页地址 → 点「自动识别」→ 看缩略图预览 → 保存；程序会自动填列表项、标题、图片等选择器，识别不了再手动改。不执行 JavaScript，适合静态壁纸站
+  - **网页（需要登录 / JavaScript）**：点「打开网页 / 登录…」，在内置浏览器登录或翻到目标页后点右上角「读取当前页面」；关闭弹窗后自动识别并显示缩略图预览，确认后保存。保存的地址会自动跟随登录后的最终页面，登录 Cookie 保存在本机，预览缩略图也会自动带上登录态
+- **自动识别与预览**：HTML / 登录网页可直接点「自动识别 / 识别当前页面」，程序从页面结构猜一组 CSS 选择器并自动预览前 6 张缩略图；识别失败会提示改用登录网页源或手动填「列表项」。预览区显示真实缩略图和标题，不用先保存再到主窗口检查
+- **字段映射**：API 的列表路径支持 `data.items`、`hits`、`items` 这类简单路径，根数组留空；图片和标题字段支持 `urls.small`、`author.name` 这种取值，也支持 `https://picsum.photos/id/{id}/1920/1080`、`{width}x{height}` 这种模板拼接。筛选条件可写「字段 = 值」，例如 NASA 用 `media_type = image` 排除视频
+- **网页选择器**：列表项选择器必填，例如 `.wallpaper-item`、`article.card`；标题/作者/原图/分辨率可留空。图片支持 `data-src`、`data-original`、`srcset`、背景图 `url(...)` 和相对地址；普通 HTML 与登录网页共用这套选择器
+- **Key / 登录**：API Key 支持不额外添加、URL 查询参数或请求头（可加 `Bearer ` 前缀），落盘前用 Windows DPAPI 加密，只有当前 Windows 用户能解密；网页源的 Cookie 存在 `%LOCALAPPDATA%\Paperly\web_profile`，可在编辑器里点「清除登录」统一退出
+- **自定义源限制**：网页源目前只取首屏，不参与「加载更多」分页；普通 HTML 不执行 JavaScript，需要登录或 JS 渲染请选网页类型。请求失败时会回退 30 天内的旧缓存；每个源可单独设置每次数量（4–48）、Referer 和 6 小时级缓存
 - 卡片右上角常驻下载按钮；双击卡片打开大图预览，右键可查看大图、下载或复制图片地址
 - 下载完成后自动加入本地壁纸库，并打上「在线下载」标签；在线卡片保留右上角绿色勾作为完成标记，双击直接打开本地文件，不重复显示「已下载」文字
 - 如果下载目录不在壁纸库中，选择目录时会自动把它加入壁纸库，下载的图立刻出现在「全部壁纸」里
@@ -153,7 +162,8 @@
 %APPDATA%\Paperly\config.json
 ```
 
-包含：壁纸文件夹列表、轮换设置、收藏列表、下载目录、动态壁纸偏好、托盘与排序设置等，删除该文件可恢复默认设置。
+包含：壁纸文件夹列表、轮换设置、收藏列表、下载目录、动态壁纸偏好、托盘与排序设置、自定义壁纸源等，删除该文件可恢复默认设置。
+自定义源的 API Key 以 `dpapi:` 前缀加密保存，只能由保存它的 Windows 用户解密；删除配置会一并删除这些源。
 旧版 `WallpaperManager` 目录下的配置、缓存与开机自启项会在首次启动时自动迁移到新名字下。
 
 ## 崩溃日志
@@ -188,7 +198,7 @@ python main.py
 ## 打包
 
 ```powershell
-# 唯一发布版本：生成 dist\Paperly_v1.0.0_portable.exe
+# 唯一发布版本：生成 dist\Paperly_v1.1.0_portable.exe
 python -m PyInstaller --noconfirm --clean Paperly_portable.spec
 ```
 

@@ -15,6 +15,7 @@ import base64
 import re
 import faulthandler
 import traceback
+from urllib.parse import urljoin
 
 # ============================================================
 # 崩溃日志：打包版没有控制台，异常必须落盘才能定位闪退
@@ -70,11 +71,11 @@ _setup_crash_logging()
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QListWidget, QListWidgetItem, QPushButton, QLabel,
-    QSpinBox, QCheckBox, QFileDialog, QSystemTrayIcon,
+    QListView, QSpinBox, QCheckBox, QFileDialog, QSystemTrayIcon,
     QMenu, QScrollArea, QMessageBox, QInputDialog, QToolTip,
     QToolButton, QLayout, QWidgetItem, QFrame, QSlider, QDialog,
     QComboBox, QAbstractButton, QAbstractSpinBox, QLineEdit, QColorDialog,
-    QTableWidget, QTableWidgetItem, QHeaderView,
+    QTableWidget, QTableWidgetItem, QHeaderView, QPlainTextEdit, QFormLayout,
     QSizePolicy, QGraphicsScene, QGraphicsPixmapItem, QGraphicsBlurEffect,
     QStackedWidget, QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
 )
@@ -83,7 +84,9 @@ from PySide6.QtCore import (
     Property, QPropertyAnimation, QEasingCurve, QPointF, QObject,
     QBuffer, QIODevice,
 )
-from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtNetwork import (
+    QLocalServer, QLocalSocket, QNetworkAccessManager, QNetworkRequest,
+)
 from PySide6.QtGui import (
     QPixmap, QIcon, QAction, QKeySequence, QShortcut, QFont,
     QPainter, QColor, QImage, QImageReader, QPainterPath, QBrush,
@@ -98,7 +101,24 @@ from video_wallpaper import VideoWallpaperEngine
 from wallpaper_host import run_wallpaper_host
 import thumbnail_service as ts
 
-APP_VERSION = "1.0.0"
+try:
+    from web_source import (
+        WEB_SOURCE_AVAILABLE, WEB_SOURCE_ERROR, WebSourceBrowser,
+        WebSourceLoader, clear_web_storage, captured_cookie_for,
+    )
+except Exception as _web_exc:  # QtWebEngine 缺失时仍允许使用 API / HTML 源
+    WEB_SOURCE_AVAILABLE = False
+    WEB_SOURCE_ERROR = str(_web_exc) or _web_exc.__class__.__name__
+    WebSourceBrowser = None
+    WebSourceLoader = None
+
+    def clear_web_storage():
+        return None
+
+    def captured_cookie_for(_url):
+        return ""
+
+APP_VERSION = "1.1.0"
 INSTANCE_NAME = "Paperly.MainInstance.v1"
 
 # ---- Win32 无边框窗口所需的常量与结构（模块级缓存，避免每条消息重复 import）----
@@ -417,6 +437,100 @@ ONLINE_SOURCES = [
      "categories": False, "page_size": 24},
 ]
 ONLINE_SOURCE_MAP = {item["key"]: item for item in ONLINE_SOURCES}
+
+# 自定义 API 源的起步模板：用户只改名称、Key 或关键词，不写代码
+CUSTOM_SOURCE_TEMPLATES = [
+    {
+        "label": "空白 API 源",
+        "config": {
+            "name": "",
+            "url": "",
+            "count": 24,
+            "list_path": "",
+            "fields": {
+                "id": "id", "title": "title", "author": "author",
+                "thumb": "thumb", "full": "url", "resolution": "resolution",
+            },
+        },
+    },
+    {
+        "label": "Lorem Picsum（无需 Key）",
+        "config": {
+            "name": "Picsum 随机",
+            "url": "https://picsum.photos/v2/list?page={page}&limit={count}",
+            "count": 24,
+            "list_path": "",
+            "fields": {
+                "id": "id", "title": "author", "author": "author",
+                "thumb": "https://picsum.photos/id/{id}/480/270",
+                "full": "https://picsum.photos/id/{id}/1920/1080",
+                "resolution": "1920x1080",
+            },
+            "referer": "https://picsum.photos/",
+        },
+    },
+    {
+        "label": "Pixabay 关键词（需 Key）",
+        "config": {
+            "name": "Pixabay 风景",
+            "url": ("https://pixabay.com/api/?key={api_key}"
+                    "&q=landscape&image_type=photo&orientation=horizontal"
+                    "&per_page={count}&page={page}&safesearch=true"),
+            "count": 24,
+            "list_path": "hits",
+            "fields": {
+                "id": "id", "title": "tags", "author": "user",
+                "thumb": "webformatURL", "full": "largeImageURL",
+                "resolution": "{imageWidth}x{imageHeight}",
+            },
+            "referer": "https://pixabay.com/",
+        },
+    },
+    {
+        "label": "NASA APOD（需免费 Key）",
+        "config": {
+            "name": "NASA 太空",
+            "url": "https://api.nasa.gov/planetary/apod?api_key={api_key}&count={count}",
+            "count": 24,
+            "list_path": "",
+            "fields": {
+                "id": "date", "title": "title", "author": "copyright",
+                "thumb": "url", "full": "hdurl", "resolution": "",
+            },
+            "filter_field": "media_type",
+            "filter_value": "image",
+            "referer": "https://apod.nasa.gov/",
+        },
+    },
+    {
+        "label": "空白 HTML 网页源",
+        "config": {
+            "kind": "html",
+            "name": "",
+            "url": "",
+            "count": 24,
+            "selectors": {
+                "item": "", "title": "", "author": "",
+                "image": "img", "link": "", "full": "",
+                "resolution": "", "image_attr": "",
+            },
+        },
+    },
+    {
+        "label": "空白 JS / 登录网页源",
+        "config": {
+            "kind": "web",
+            "name": "",
+            "url": "",
+            "count": 24,
+            "selectors": {
+                "item": "", "title": "", "author": "",
+                "image": "img", "link": "", "full": "",
+                "resolution": "", "image_attr": "",
+            },
+        },
+    },
+]
 
 
 # ============================================================
@@ -1912,11 +2026,12 @@ class OnlineLoader(QThread):
 
     PAGE_SIZE = 20
 
-    def __init__(self, source="360:9", page=0, pixabay_key=""):
+    def __init__(self, source="360:9", page=0, pixabay_key="", custom_source=None):
         super().__init__()
         self.source = source
         self.page = max(0, int(page))
         self.pixabay_key = (pixabay_key or "").strip()
+        self.custom_source = custom_source
 
     def run(self):
         base = self.source.split(":", 1)[0]
@@ -1936,6 +2051,18 @@ class OnlineLoader(QThread):
             elif base == "pixabay":
                 result = WallpaperEngine.fetch_pixabay_list(
                     self.pixabay_key, count=24)
+            elif self.custom_source:
+                kind = str(self.custom_source.get("kind") or "api")
+                if kind == "html":
+                    result = WallpaperEngine.fetch_custom_html_list(
+                        self.custom_source,
+                        count=self.custom_source.get("count", 24),
+                        page=self.page + 1)
+                else:
+                    result = WallpaperEngine.fetch_custom_api_list(
+                        self.custom_source,
+                        count=self.custom_source.get("count", 24),
+                        page=self.page + 1)
             else:
                 result = []
         except Exception as exc:
@@ -1945,6 +2072,74 @@ class OnlineLoader(QThread):
             self.done.emit(result)
         else:
             self.failed.emit(error)
+
+
+class CustomSourceTestThread(QThread):
+    """在设置窗口里测试自定义 API 源，不阻塞界面。"""
+    done = Signal(list)
+    failed = Signal(str)
+
+    def __init__(self, source, count=6):
+        super().__init__()
+        self.source = dict(source or {})
+        self.count = max(4, min(12, int(count or 6)))
+
+    def run(self):
+        try:
+            if self.isInterruptionRequested():
+                return
+            kind = str(self.source.get("kind") or "api")
+            if kind == "html":
+                items = WallpaperEngine.fetch_custom_html_list(
+                    self.source, count=self.count, page=1, use_cache=False)
+            else:
+                items = WallpaperEngine.fetch_custom_api_list(
+                    self.source, count=self.count, page=1, use_cache=False)
+            if not self.isInterruptionRequested():
+                self.done.emit(items)
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.failed.emit(str(exc) or exc.__class__.__name__)
+
+
+class CustomSourceDetectThread(QThread):
+    """抓取 HTML / 使用已渲染页面，自动猜一组选择器。"""
+    done = Signal(object, str, str)
+    failed = Signal(str)
+
+    def __init__(self, source, html_text="", base_url="", page=1):
+        super().__init__()
+        self.source = dict(source or {})
+        self.html_text = str(html_text or "")
+        self.base_url = str(base_url or "")
+        self.page = max(1, int(page or 1))
+
+    def run(self):
+        try:
+            if self.isInterruptionRequested():
+                return
+            html_text = self.html_text
+            base_url = self.base_url
+            if not html_text:
+                html_text, base_url = WallpaperEngine.fetch_custom_html_page(
+                    self.source, self.page)
+            result = WallpaperEngine.suggest_custom_selectors(
+                self.source, html_text, base_url)
+            if not self.isInterruptionRequested():
+                self.done.emit(result, html_text, base_url)
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.failed.emit(str(exc) or exc.__class__.__name__)
+
+
+_CUSTOM_SOURCE_THREADS = set()
+
+
+def _track_custom_source_thread(thread):
+    """设置窗口关闭时线程可能仍在收尾，保留引用直到 finished。"""
+    _CUSTOM_SOURCE_THREADS.add(thread)
+    thread.finished.connect(
+        lambda t=thread: _CUSTOM_SOURCE_THREADS.discard(t))
 
 
 class OnlineThumbLoader(QThread):
@@ -1957,9 +2152,11 @@ class OnlineThumbLoader(QThread):
     )
     WORKERS = 8
 
-    def __init__(self, tasks):
+    def __init__(self, tasks, referer="", cookie=""):
         super().__init__()
         self.tasks = tasks
+        self.referer = str(referer or "")
+        self.cookie = str(cookie or "")
 
     @staticmethod
     def _cache_path(url):
@@ -1972,7 +2169,11 @@ class OnlineThumbLoader(QThread):
         os.makedirs(self.CACHE_DIR, exist_ok=True)
 
         def load(item):
-            idx, url = item
+            if len(item) >= 3:
+                idx, url, task_cookie = item[0], item[1], item[2]
+            else:
+                idx, url = item
+                task_cookie = self.cookie
             if self.isInterruptionRequested():
                 return
             cp = self._cache_path(url)
@@ -1989,8 +2190,12 @@ class OnlineThumbLoader(QThread):
                 "User-Agent": "Mozilla/5.0",
                 "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
             }
-            if "360" in url or "qhimg" in url or "qhimgs" in url:
+            if self.referer:
+                headers["Referer"] = self.referer
+            elif "360" in url or "qhimg" in url or "qhimgs" in url:
                 headers["Referer"] = "http://zhuti.360.cn/"
+            if task_cookie:
+                headers["Cookie"] = task_cookie
             for _ in range(2):
                 try:
                     req = urllib.request.Request(url, headers=headers)
@@ -2038,13 +2243,14 @@ class Downloader(QThread):
             return "域名解析失败"
         return raw[:80] or "网络异常"
 
-    def __init__(self, url, save_dir):
+    def __init__(self, url, save_dir, referer="", cookie=""):
         super().__init__()
         self.url = url
         self.save_dir = save_dir
-        self.referer = ""
+        self.referer = str(referer or "")
+        self.cookie = str(cookie or "")
         low = (url or "").lower()
-        if "360" in low or "qhimg" in low or "qhimgs" in low:
+        if not self.referer and ("360" in low or "qhimg" in low or "qhimgs" in low):
             self.referer = "http://zhuti.360.cn/"
 
     def run(self):
@@ -2082,6 +2288,8 @@ class Downloader(QThread):
                     })
                     if self.referer:
                         req.add_header("Referer", self.referer)
+                    if self.cookie:
+                        req.add_header("Cookie", self.cookie)
                     with urllib.request.urlopen(req, timeout=30) as resp:
                         data = resp.read()
                     if len(data) < 8000:
@@ -3173,7 +3381,61 @@ class SettingsDialog(QDialog):
         kh.addLayout(key_ctrl)
         self._update_pixabay_state()
         online_card = self._section("在线来源", [key_row])
-        self.stack.addWidget(self._page("下载与来源", [dir_card, online_card]))
+
+        # ---------- 自定义 API 源 ----------
+        self.custom_source_list = QListWidget()
+        self.custom_source_list.setObjectName("customSourceList")
+        self.custom_source_list.setFixedHeight(116)
+        self.custom_source_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.custom_source_list.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.custom_source_list.itemSelectionChanged.connect(
+            self._update_custom_source_buttons)
+        self.custom_source_list.itemDoubleClicked.connect(
+            lambda _item: self._edit_custom_source())
+
+        self.btn_add_source = QPushButton("添加源…")
+        self.btn_add_source.setObjectName("setPrimary")
+        self.btn_add_source.setCursor(Qt.PointingHandCursor)
+        self.btn_add_source.clicked.connect(self._add_custom_source)
+        self.btn_edit_source = QPushButton("编辑…")
+        self.btn_edit_source.setObjectName("setGhost")
+        self.btn_edit_source.setCursor(Qt.PointingHandCursor)
+        self.btn_edit_source.clicked.connect(self._edit_custom_source)
+        self.btn_del_source = QPushButton("删除")
+        self.btn_del_source.setObjectName("setGhost")
+        self.btn_del_source.setCursor(Qt.PointingHandCursor)
+        self.btn_del_source.clicked.connect(self._delete_custom_source)
+
+        source_wrap = QWidget()
+        sv = QVBoxLayout(source_wrap)
+        sv.setContentsMargins(16, 10, 16, 14)
+        sv.setSpacing(8)
+        source_head = QHBoxLayout()
+        source_head.setSpacing(8)
+        source_hint = QLabel(
+            "有 JSON 接口选 API；不用登录的网页选 HTML；要登录或图片要等 "
+            "JavaScript 选登录网页。点「添加源…」按提示走，网页可自动识别选择器。")
+        source_hint.setObjectName("rowDesc")
+        source_hint.setWordWrap(True)
+        source_head.addWidget(source_hint, 1)
+        source_head.addWidget(self._help_icon(
+            "添加时按编号步骤填：1 选来源类型，2 填列表地址，"
+            "3 点「自动识别」或「测试连接」看预览，4 保存。"
+            "登录网页可在弹窗里登录后读取当前页面，登录状态保存在本机。"),
+            0, Qt.AlignVCenter)
+        source_head.addWidget(self.btn_add_source, 0, Qt.AlignVCenter)
+        sv.addLayout(source_head)
+        sv.addWidget(self.custom_source_list)
+        source_actions = QHBoxLayout()
+        source_actions.setSpacing(8)
+        source_actions.addWidget(self.btn_edit_source)
+        source_actions.addWidget(self.btn_del_source)
+        source_actions.addStretch(1)
+        sv.addLayout(source_actions)
+        custom_card = self._section("自定义壁纸源", [source_wrap])
+        self.stack.addWidget(self._page(
+            "下载与来源", [dir_card, custom_card, online_card]))
+        self._refresh_custom_source_list()
 
         # ---------- 存储 ----------
         self.lbl_cache = QLabel("计算中…")
@@ -3548,6 +3810,94 @@ class SettingsDialog(QDialog):
                 and self.main.online_source.split(":", 1)[0] == "pixabay"):
             self.main._load_online_wallpapers()
 
+    # ---------- 自定义源管理 ----------
+
+    def _refresh_custom_source_list(self):
+        if not hasattr(self, "custom_source_list"):
+            return
+        self.custom_source_list.blockSignals(True)
+        self.custom_source_list.clear()
+        sources = list(getattr(self.engine, "custom_sources", []) or [])
+        if not sources:
+            item = QListWidgetItem("还没有自定义源，点右上角「添加源…」")
+            item.setFlags(Qt.NoItemFlags)
+            self.custom_source_list.addItem(item)
+        else:
+            for source in sources:
+                name = str(source.get("name") or "自定义源")
+                count = source.get("count") or 24
+                kind = str(source.get("kind") or "api")
+                if kind == "html":
+                    mode = "HTML 网页"
+                elif kind == "web":
+                    mode = "登录 / JS 网页"
+                else:
+                    mode = {"query": "URL 参数", "header": "请求头",
+                            "none": "无需 Key"}.get(
+                                source.get("key_mode"), "无需 Key")
+                item = QListWidgetItem(f"{name}    ·    {count} 张/次    ·    {mode}")
+                item.setData(Qt.UserRole, str(source.get("id") or ""))
+                item.setToolTip(str(source.get("url") or ""))
+                self.custom_source_list.addItem(item)
+        if sources and self.custom_source_list.currentRow() < 0:
+            self.custom_source_list.setCurrentRow(0)
+        self.custom_source_list.blockSignals(False)
+        self._update_custom_source_buttons()
+
+    def _selected_custom_source_id(self):
+        if not hasattr(self, "custom_source_list"):
+            return ""
+        item = self.custom_source_list.currentItem()
+        if item is None:
+            return ""
+        return str(item.data(Qt.UserRole) or "")
+
+    def _update_custom_source_buttons(self):
+        if not hasattr(self, "btn_edit_source"):
+            return
+        selected = bool(self._selected_custom_source_id())
+        self.btn_edit_source.setEnabled(selected)
+        self.btn_del_source.setEnabled(selected)
+
+    def _add_custom_source(self):
+        dlg = CustomSourceDialog(self.main, None, self)
+        if dlg.exec() == QDialog.Accepted:
+            self._refresh_custom_source_list()
+            self.main._reload_custom_sources()
+            if dlg.saved_source_id:
+                self.main._set_online_source(dlg.saved_source_id)
+
+    def _edit_custom_source(self):
+        source_id = self._selected_custom_source_id()
+        if not source_id:
+            return
+        source = self.engine.get_custom_source(source_id)
+        if not source:
+            self._refresh_custom_source_list()
+            return
+        dlg = CustomSourceDialog(self.main, source, self)
+        if dlg.exec() == QDialog.Accepted:
+            self._refresh_custom_source_list()
+            self.main._reload_custom_sources()
+
+    def _delete_custom_source(self):
+        source_id = self._selected_custom_source_id()
+        if not source_id:
+            return
+        source = self.engine.get_custom_source(source_id)
+        if not source:
+            return
+        answer = QMessageBox.question(
+            self, "删除自定义源",
+            f"确定删除「{source.get('name') or '这个来源'}」吗？\n"
+            "已经下载到本地的壁纸不会被删除。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        self.engine.delete_custom_source(source_id)
+        self._refresh_custom_source_list()
+        self.main._reload_custom_sources()
+
     # ---------- 命名与整理 ----------
 
     NAMING_PRESETS = {
@@ -3848,6 +4198,1057 @@ class SettingsDialog(QDialog):
 # ============================================================
 # 主窗口
 # ============================================================
+class CustomSourceDialog(QDialog):
+    """添加 / 编辑自定义壁纸源：API / HTML / 登录网页，不要求用户写代码。"""
+
+    def __init__(self, main, source=None, parent=None):
+        super().__init__(parent or main)
+        self.main = main
+        self.engine = main.engine
+        self.source = dict(source or {})
+        self.saved_source_id = ""
+        self._test_thread = None
+        self._detect_thread = None
+        self._applying_template = False
+        self._loading_fields = False
+        self._closing = False
+        self._web_html = ""
+        self._web_url = ""
+        self._web_snapshot_url = ""
+        self._web_cookie = ""
+        self._detected_html = ""
+        self._detected_url = ""
+        self._detected_input_url = ""
+
+        self.setObjectName("customSourceDialog")
+        self.setWindowTitle("添加壁纸源" if not source else "编辑壁纸源")
+        self.setModal(True)
+        self.resize(720, 760)
+        self.setMinimumSize(620, 560)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            self.resize(
+                min(720, max(620, geo.width() - 60)),
+                min(760, max(560, geo.height() - 60)),
+            )
+        self.setStyleSheet(main._style())
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 16)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        title = QLabel("添加自定义壁纸源" if not source else "编辑自定义壁纸源")
+        title.setObjectName("settingsPageTitle")
+        title_box.addWidget(title)
+        subtitle = QLabel(
+            "支持 JSON API、普通 HTML 和需要登录 / JavaScript 的网页；不用写代码。")
+        subtitle.setObjectName("rowDesc")
+        title_box.addWidget(subtitle)
+        head.addLayout(title_box, 1)
+        self.combo_template = QComboBox()
+        self.combo_template.setObjectName("setCombo")
+        self.combo_template.addItem("从模板开始…", -1)
+        for index, template in enumerate(CUSTOM_SOURCE_TEMPLATES):
+            self.combo_template.addItem(template["label"], index)
+        self.combo_template.currentIndexChanged.connect(self._on_template_changed)
+        head.addWidget(self.combo_template, 0, Qt.AlignTop)
+        root.addLayout(head)
+
+        self.lbl_guide = QLabel("")
+        self.lbl_guide.setObjectName("sourceGuide")
+        self.lbl_guide.setWordWrap(True)
+        root.addWidget(self.lbl_guide)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("sourceFormScroll")
+        self.form_scroll = scroll
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        form_host = QWidget()
+        form_host.setObjectName("sourceFormHost")
+        form = QFormLayout(form_host)
+        self.form_layout = form
+        form.setContentsMargins(0, 2, 4, 8)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(8)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+
+        def line(placeholder="", password=False):
+            edit = QLineEdit()
+            edit.setObjectName("sourceInput")
+            edit.setPlaceholderText(placeholder)
+            if password:
+                edit.setEchoMode(QLineEdit.Password)
+                edit.setClearButtonEnabled(True)
+            return edit
+
+        def add_label(text):
+            label = QLabel(text)
+            label.setObjectName("setSection")
+            form.addRow(label)
+
+        def section_label(text):
+            label = QLabel(text)
+            label.setObjectName("setSection")
+            return label
+
+        add_label("基本信息")
+        self.combo_kind = QComboBox()
+        self.combo_kind.setObjectName("setCombo")
+        self.combo_kind.addItem("API（JSON 接口）", "api")
+        self.combo_kind.addItem("网页（普通 HTML）", "html")
+        self.combo_kind.addItem("网页（需要登录 / JavaScript）", "web")
+        self.combo_kind.currentIndexChanged.connect(self._on_kind_changed)
+        form.addRow("来源类型", self.combo_kind)
+
+        self.edit_name = line("例如：我的风景源")
+        form.addRow("来源名称", self.edit_name)
+
+        self.edit_url = line(
+            "https://example.com/list 或 https://api.example.com/photos?page={page}")
+        form.addRow("列表地址", self.edit_url)
+        url_hint = QLabel(
+            "可用占位符：{page}、{count}、{api_key}；API / HTML / 网页共用。")
+        url_hint.setObjectName("rowDesc")
+        form.addRow("", url_hint)
+
+        api_row = QWidget()
+        self.api_row = api_row
+        api_layout = QHBoxLayout(api_row)
+        api_layout.setContentsMargins(0, 0, 0, 0)
+        api_layout.setSpacing(6)
+        self.combo_key_mode = QComboBox()
+        self.combo_key_mode.addItem("不额外添加 Key", "none")
+        self.combo_key_mode.addItem("拼到 URL 参数", "query")
+        self.combo_key_mode.addItem("放进请求头", "header")
+        self.combo_key_mode.setToolTip(
+            "地址里有 {api_key} 时，Key 会直接填进地址；"
+            "需要额外的 key= 参数或 Authorization 头时再选后两项。")
+        self.combo_key_mode.currentIndexChanged.connect(self._on_key_mode_changed)
+        self.edit_key = line("粘贴 API Key，只保存在本机", password=True)
+        self.edit_key.setMinimumWidth(220)
+        api_layout.addWidget(self.combo_key_mode)
+        api_layout.addWidget(self.edit_key, 1)
+        form.addRow("API Key", api_row)
+
+        self.edit_key_name = line("参数名 / Header 名")
+        key_name_row = QWidget()
+        self.key_name_row = key_name_row
+        key_name_layout = QHBoxLayout(key_name_row)
+        key_name_layout.setContentsMargins(0, 0, 0, 0)
+        key_name_layout.setSpacing(6)
+        self.edit_key_prefix = line("例如 Bearer （可留空）")
+        key_name_layout.addWidget(self.edit_key_name, 1)
+        key_name_layout.addWidget(self.edit_key_prefix, 1)
+        form.addRow("Key 名称 / 前缀", key_name_row)
+
+        self.edit_headers = QPlainTextEdit()
+        self.edit_headers.setObjectName("sourceHeaders")
+        self.edit_headers.setFixedHeight(58)
+        self.edit_headers.setPlaceholderText(
+            "可选，每行一个：Accept-Language: zh-CN")
+        form.addRow("额外请求头", self.edit_headers)
+
+        # ---------- API / 网页 两种不同的返回结构 ----------
+        self.type_stack = QStackedWidget()
+        self.type_stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+
+        self.api_page = QWidget()
+        api_form = QFormLayout(self.api_page)
+        api_form.setContentsMargins(0, 2, 4, 8)
+        api_form.setHorizontalSpacing(14)
+        api_form.setVerticalSpacing(8)
+        api_form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        api_form.addRow(section_label("返回结构（多数接口可留空）"))
+        self.edit_list_path = line("例如 data.items；根数组留空")
+        api_form.addRow("列表路径", self.edit_list_path)
+
+        fields_host = QWidget()
+        fields_h = QHBoxLayout(fields_host)
+        fields_h.setContentsMargins(0, 0, 0, 0)
+        fields_h.setSpacing(12)
+        fields_left = QFormLayout()
+        fields_left.setContentsMargins(0, 0, 0, 0)
+        fields_left.setHorizontalSpacing(8)
+        fields_left.setVerticalSpacing(6)
+        fields_right = QFormLayout()
+        fields_right.setContentsMargins(0, 0, 0, 0)
+        fields_right.setHorizontalSpacing(8)
+        fields_right.setVerticalSpacing(6)
+        self.edit_field_id = line("id")
+        self.edit_field_title = line("title")
+        self.edit_field_author = line("author")
+        self.edit_field_thumb = line("thumb / urls.small")
+        self.edit_field_full = line("url / urls.full")
+        self.edit_field_resolution = line("resolution / {width}x{height}")
+        fields_left.addRow("ID", self.edit_field_id)
+        fields_left.addRow("标题", self.edit_field_title)
+        fields_left.addRow("缩略图", self.edit_field_thumb)
+        fields_right.addRow("作者", self.edit_field_author)
+        fields_right.addRow("原图", self.edit_field_full)
+        fields_right.addRow("分辨率", self.edit_field_resolution)
+        fields_h.addLayout(fields_left, 1)
+        fields_h.addLayout(fields_right, 1)
+        api_form.addRow("字段映射（一般不用改）", fields_host)
+
+        filter_row = QWidget()
+        filter_layout = QHBoxLayout(filter_row)
+        filter_layout.setContentsMargins(0, 0, 0, 0)
+        filter_layout.setSpacing(6)
+        self.edit_filter_field = line("例如 media_type")
+        self.edit_filter_value = line("例如 image")
+        filter_layout.addWidget(self.edit_filter_field, 1)
+        filter_layout.addWidget(QLabel("等于"))
+        filter_layout.addWidget(self.edit_filter_value, 1)
+        api_form.addRow("筛选条件（可选）", filter_row)
+
+        self.web_page = QWidget()
+        web_form = QFormLayout(self.web_page)
+        web_form.setContentsMargins(0, 2, 4, 8)
+        web_form.setHorizontalSpacing(14)
+        web_form.setVerticalSpacing(8)
+        web_form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        web_form.addRow(section_label("网页选择器（CSS）"))
+
+        selectors_host = QWidget()
+        selectors_h = QHBoxLayout(selectors_host)
+        selectors_h.setContentsMargins(0, 0, 0, 0)
+        selectors_h.setSpacing(12)
+        sel_left = QFormLayout()
+        sel_left.setContentsMargins(0, 0, 0, 0)
+        sel_left.setHorizontalSpacing(8)
+        sel_left.setVerticalSpacing(6)
+        sel_right = QFormLayout()
+        sel_right.setContentsMargins(0, 0, 0, 0)
+        sel_right.setHorizontalSpacing(8)
+        sel_right.setVerticalSpacing(6)
+        self.edit_sel_item = line(".item, article, .thumb")
+        self.edit_sel_title = line(".title（留空取整项文字）")
+        self.edit_sel_thumb = line("img（留空自动找图片）")
+        self.edit_sel_attr = line("src / data-src（留空自动）")
+        self.edit_sel_author = line(".author（可选）")
+        self.edit_sel_link = line("a（可选）")
+        self.edit_sel_full = line("可选，留空用缩略图地址")
+        self.edit_sel_resolution = line("可选，例如 .resolution")
+        sel_left.addRow("列表项 *", self.edit_sel_item)
+        sel_left.addRow("标题", self.edit_sel_title)
+        sel_left.addRow("缩略图", self.edit_sel_thumb)
+        sel_left.addRow("图片属性", self.edit_sel_attr)
+        sel_right.addRow("作者", self.edit_sel_author)
+        sel_right.addRow("详情链接", self.edit_sel_link)
+        sel_right.addRow("原图", self.edit_sel_full)
+        sel_right.addRow("分辨率", self.edit_sel_resolution)
+        selectors_h.addLayout(sel_left, 1)
+        selectors_h.addLayout(sel_right, 1)
+        web_form.addRow("选择器", selectors_host)
+
+        select_hint = QLabel(
+            "自动识别 data-src / srcset / 背景图；支持相对地址。"
+            "普通 HTML 不执行 JavaScript，需要登录或 JS 请选上面的网页类型。")
+        select_hint.setObjectName("rowDesc")
+        select_hint.setWordWrap(True)
+        web_form.addRow("", select_hint)
+
+        self.web_open_row = QWidget()
+        web_open_layout = QHBoxLayout(self.web_open_row)
+        web_open_layout.setContentsMargins(0, 0, 0, 0)
+        web_open_layout.setSpacing(8)
+        self.btn_web_open = QPushButton("打开网页 / 登录…")
+        self.btn_web_open.setObjectName("setPrimary")
+        self.btn_web_open.setCursor(Qt.PointingHandCursor)
+        self.btn_web_open.clicked.connect(self._open_web_browser)
+        self.btn_web_clear = QPushButton("清除登录")
+        self.btn_web_clear.setObjectName("setGhost")
+        self.btn_web_clear.setCursor(Qt.PointingHandCursor)
+        self.btn_web_clear.clicked.connect(self._clear_web_login)
+        self.lbl_web_state = QLabel("需要登录的站点：先打开网页登录，再读取当前页。")
+        self.lbl_web_state.setObjectName("sourceStatus")
+        self.lbl_web_state.setWordWrap(True)
+        web_open_layout.addWidget(self.btn_web_open)
+        web_open_layout.addWidget(self.btn_web_clear)
+        web_open_layout.addWidget(self.lbl_web_state, 1)
+        web_form.insertRow(0, "网页登录", self.web_open_row)
+
+        self.type_stack.addWidget(self.api_page)
+        self.type_stack.addWidget(self.web_page)
+        form.addRow(self.type_stack)
+
+        bottom_row = QWidget()
+        bottom_layout = QHBoxLayout(bottom_row)
+        bottom_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_layout.setSpacing(8)
+        self.spin_count = QSpinBox()
+        self.spin_count.setRange(4, 48)
+        self.spin_count.setValue(24)
+        self.spin_count.setSuffix(" 张/次")
+        self.spin_count.setFixedWidth(104)
+        self.edit_referer = line("图片防盗链时需要")
+        bottom_layout.addWidget(self.spin_count)
+        bottom_layout.addWidget(self.edit_referer, 1)
+        form.addRow("每次数量 / Referer", bottom_row)
+
+        scroll.setWidget(form_host)
+        root.addWidget(scroll, 1)
+
+        test_row = QHBoxLayout()
+        test_row.setSpacing(8)
+        self.btn_auto_detect = QPushButton("自动识别")
+        self.btn_auto_detect.setObjectName("setPrimary")
+        self.btn_auto_detect.setCursor(Qt.PointingHandCursor)
+        self.btn_auto_detect.setToolTip(
+            "从当前网页里找重复的图片卡片，自动填好 CSS 选择器")
+        self.btn_auto_detect.clicked.connect(self._auto_detect)
+        self.btn_test = QPushButton("测试连接")
+        self.btn_test.setObjectName("setGhost")
+        self.btn_test.setCursor(Qt.PointingHandCursor)
+        self.btn_test.clicked.connect(self._test_source)
+        self.lbl_test_status = QLabel("填写后点「测试连接」预览")
+        self.lbl_test_status.setObjectName("sourceStatus")
+        test_row.addWidget(self.btn_auto_detect)
+        test_row.addWidget(self.btn_test)
+        test_row.addWidget(self.lbl_test_status, 1)
+        root.addLayout(test_row)
+
+        self.preview_list = QListWidget()
+        self.preview_list.setObjectName("sourcePreviewList")
+        self.preview_list.setViewMode(QListView.IconMode)
+        self.preview_list.setFlow(QListView.LeftToRight)
+        self.preview_list.setWrapping(False)
+        self.preview_list.setMovement(QListView.Static)
+        self.preview_list.setIconSize(QSize(96, 54))
+        self.preview_list.setGridSize(QSize(116, 92))
+        self.preview_list.setFixedHeight(112)
+        self.preview_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.preview_list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._preview_thumb_loader = None
+        self._preview_test_count = 0
+        self._preview_nam = QNetworkAccessManager(self)
+        self._preview_replies = []
+        self._preview_loaded = 0
+        self._preview_failed = 0
+        self.preview_list.setVisible(False)
+        root.addWidget(self.preview_list)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.setObjectName("setGhost")
+        btn_cancel.setCursor(Qt.PointingHandCursor)
+        btn_cancel.clicked.connect(self.reject)
+        btn_save = QPushButton("保存")
+        btn_save.setObjectName("setPrimary")
+        btn_save.setCursor(Qt.PointingHandCursor)
+        btn_save.clicked.connect(self._save_source)
+        self.btn_save = btn_save
+        buttons.addWidget(btn_cancel)
+        buttons.addWidget(btn_save)
+        root.addLayout(buttons)
+
+        self._load_source()
+        self._on_key_mode_changed()
+        self._on_kind_changed()
+        self.edit_url.textChanged.connect(self._on_source_url_changed)
+
+    def _load_source(self):
+        source = self.source
+        self._loading_fields = True
+        try:
+            kind = str(source.get("kind") or "api")
+            kind_index = self.combo_kind.findData(kind)
+            self.combo_kind.setCurrentIndex(max(0, kind_index))
+            self.edit_name.setText(str(source.get("name") or ""))
+            self.edit_url.setText(str(source.get("url") or ""))
+            self.edit_key.setText(str(source.get("api_key") or ""))
+            mode = str(source.get("key_mode") or "none")
+            index = self.combo_key_mode.findData(mode)
+            self.combo_key_mode.setCurrentIndex(max(0, index))
+            self.edit_key_name.setText(str(source.get("key_name") or ""))
+            self.edit_key_prefix.setText(str(source.get("key_prefix") or ""))
+            headers = source.get("headers") or {}
+            if isinstance(headers, dict):
+                self.edit_headers.setPlainText(
+                    "\n".join(f"{k}: {v}" for k, v in headers.items()))
+            self.edit_list_path.setText(str(source.get("list_path") or ""))
+            fields = source.get("fields") or {}
+            self.edit_field_id.setText(str(fields.get("id") or "id"))
+            self.edit_field_title.setText(str(fields.get("title") or "title"))
+            self.edit_field_author.setText(str(fields.get("author") or "author"))
+            self.edit_field_thumb.setText(str(fields.get("thumb") or "thumb"))
+            self.edit_field_full.setText(str(fields.get("full") or "url"))
+            self.edit_field_resolution.setText(
+                str(fields.get("resolution") or "resolution"))
+            self.edit_filter_field.setText(str(source.get("filter_field") or ""))
+            self.edit_filter_value.setText(str(source.get("filter_value") or ""))
+            selectors = source.get("selectors") or {}
+            self.edit_sel_item.setText(str(selectors.get("item") or ""))
+            self.edit_sel_title.setText(str(selectors.get("title") or ""))
+            self.edit_sel_author.setText(str(selectors.get("author") or ""))
+            self.edit_sel_thumb.setText(str(selectors.get("image") or "img"))
+            self.edit_sel_link.setText(str(selectors.get("link") or ""))
+            self.edit_sel_full.setText(str(selectors.get("full") or ""))
+            self.edit_sel_resolution.setText(
+                str(selectors.get("resolution") or ""))
+            self.edit_sel_attr.setText(str(selectors.get("image_attr") or ""))
+            try:
+                self.spin_count.setValue(int(source.get("count") or 24))
+            except (TypeError, ValueError):
+                self.spin_count.setValue(24)
+            self.edit_referer.setText(str(source.get("referer") or ""))
+            # 长 URL / 模板默认显示末尾，用户看不到开头
+            self._home_cursor()
+            QTimer.singleShot(0, self._home_cursor)
+        finally:
+            self._loading_fields = False
+
+    def _home_cursor(self):
+        if getattr(self, "_closing", False):
+            return
+        for edit in (self.edit_url, self.edit_field_thumb,
+                     self.edit_field_full, self.edit_sel_full,
+                     self.edit_key):
+            try:
+                edit.setCursorPosition(0)
+            except RuntimeError:
+                pass
+
+    def _on_kind_changed(self, _index=0):
+        kind = str(self.combo_kind.currentData() or "api")
+        self.type_stack.setCurrentIndex(0 if kind == "api" else 1)
+        if hasattr(self, "form_scroll"):
+            self.form_scroll.verticalScrollBar().setValue(0)
+        is_web = kind == "web"
+        self.btn_auto_detect.setVisible(kind != "api")
+        self.btn_auto_detect.setText(
+            "识别当前页面" if is_web else "自动识别")
+        self.btn_test.setText("测试当前页面" if is_web else "测试连接")
+        if kind == "html":
+            self.lbl_guide.setText(
+                "1. 粘贴网页列表地址 → 2. 点「自动识别」→ 3. 看预览 → 4. 保存。"
+                "适合不用登录、源代码里能看到图片链接的网站。")
+        elif is_web:
+            self.lbl_guide.setText(
+                "1. 点「打开网页 / 登录…」，在弹窗里登录 → "
+                "2. 点弹窗右上角「读取当前页面」→ 3. 自动识别并预览 → 4. 保存。"
+                "适合需要登录，或图片要等 JavaScript 的网站。")
+        else:
+            self.lbl_guide.setText(
+                "1. 粘贴接口地址 → 2. 填原图字段 → 3. 测试连接 → 4. 保存。"
+                "适合网站提供 JSON 接口；第一次用可从右上角「从模板开始…」选现成例子。")
+        # 普通 HTML / 登录网页只有在真的用到 {api_key} 时才需要 Key 字段，
+        # 默认收起，避免用户面对一屏不认识的参数。
+        self._sync_key_rows()
+        if WEB_SOURCE_AVAILABLE:
+            self.btn_web_open.setEnabled(True)
+            self.btn_web_clear.setEnabled(True)
+            self.lbl_web_state.setText(
+                "需要登录的站点：先打开网页登录，再读取当前页。"
+                if is_web else "")
+        else:
+            self.btn_web_open.setEnabled(False)
+            self.btn_web_clear.setEnabled(False)
+            self.lbl_web_state.setText(
+                f"当前环境缺少 QtWebEngine：{WEB_SOURCE_ERROR}")
+        try:
+            web_form = self.web_page.layout()
+            if web_form is not None:
+                web_form.setRowVisible(self.web_open_row, is_web)
+        except Exception:
+            self.web_open_row.setVisible(is_web)
+        if not is_web:
+            self._web_html = ""
+            self._web_url = ""
+            self._web_snapshot_url = ""
+            self._web_cookie = ""
+        if kind != "html":
+            self._detected_html = ""
+            self._detected_url = ""
+            self._detected_input_url = ""
+        if is_web:
+            if self._web_html:
+                self._set_test_status("已读取页面，点「识别当前页面」预览", ok=None)
+            else:
+                self._set_test_status("需要登录：打开网页并读取当前页面", ok=None)
+        elif kind == "html":
+            self._set_test_status("填好列表地址，点「自动识别」生成选择器", ok=None)
+        else:
+            self._set_test_status("填写后点「测试连接」预览", ok=None)
+
+    def _sync_key_rows(self):
+        """按类型和 Key 模式显示 Key 行，避免无 Key 时占一整块空白。"""
+        if not hasattr(self, "form_layout"):
+            return
+        kind = str(self.combo_kind.currentData() or "api")
+        url_text = self.edit_url.text()
+        if hasattr(self, "edit_key"):
+            self.edit_key.setPlaceholderText(
+                "粘贴 API Key（会替换地址里的 {api_key}）"
+                if "{api_key}" in url_text
+                else "粘贴 API Key，只保存在本机")
+        show_key = kind == "api" or "{api_key}" in url_text
+        show_key_name = (
+            show_key
+            and str(self.combo_key_mode.currentData() or "none") != "none")
+        for row, visible in ((getattr(self, "api_row", None), show_key),
+                             (getattr(self, "key_name_row", None),
+                              show_key_name)):
+            if row is None:
+                continue
+            try:
+                self.form_layout.setRowVisible(row, visible)
+            except Exception:
+                row.setVisible(visible)
+
+    def _on_source_url_changed(self, _text):
+        if self._loading_fields:
+            return
+        if str(self.combo_kind.currentData() or "api") != "web":
+            if str(self.combo_kind.currentData() or "api") != "html":
+                return
+        self._web_html = ""
+        self._web_url = ""
+        self._web_snapshot_url = ""
+        self._web_cookie = ""
+        self._detected_html = ""
+        self._detected_url = ""
+        self._detected_input_url = ""
+        if str(self.combo_kind.currentData() or "api") == "web":
+            self.lbl_web_state.setText("地址已改变，请重新打开网页并读取。")
+            self._set_test_status("地址已改变，请重新读取网页", ok=None)
+        else:
+            self._set_test_status("地址已改变，请点「自动识别」或「测试连接」", ok=None)
+        self._sync_key_rows()
+
+
+    def _open_web_browser(self):
+        if not WEB_SOURCE_AVAILABLE or WebSourceBrowser is None:
+            self._set_test_status(
+                f"网页源不可用：{WEB_SOURCE_ERROR or '缺少 QtWebEngine'}",
+                ok=False)
+            return
+        if not self.edit_url.text().strip():
+            self._set_test_status("请先填写网页地址", ok=False)
+            return
+        try:
+            source = self._build_source(validate=False)
+        except Exception as exc:
+            self._set_test_status(f"无法打开网页：{exc}", ok=False)
+            return
+        if not source.get("url"):
+            self._set_test_status("请先填写网页地址", ok=False)
+            return
+        browser = WebSourceBrowser(self.main, source, self)
+        if browser.exec() != QDialog.Accepted:
+            return
+        self._web_html = browser.rendered_html
+        self._web_url = browser.rendered_url
+        self._web_cookie = str(getattr(browser, "cookie_header", "") or "")
+        # 登录/翻页后浏览器可能已经跳到目标页，保存的列表地址应跟随最终 URL，
+        # 否则下次主窗口还会去渲染登录前那一页。
+        if browser.rendered_url and self.edit_url.text().strip() != browser.rendered_url:
+            self._loading_fields = True
+            try:
+                self.edit_url.setText(browser.rendered_url)
+            finally:
+                self._loading_fields = False
+        self._web_snapshot_url = self.edit_url.text().strip()
+        self.lbl_web_state.setText("已读取当前页面，可点「测试当前页面」预览。")
+        if self.edit_sel_item.text().strip():
+            self._test_source()
+        else:
+            self._auto_detect()
+
+    def _clear_web_login(self):
+        if not WEB_SOURCE_AVAILABLE:
+            self._set_test_status("当前环境没有 QtWebEngine", ok=False)
+            return
+        answer = QMessageBox.question(
+            self, "清除网页登录状态",
+            "会清除所有网页源的 Cookie 和缓存，下次需要重新登录。\n"
+            "已下载的壁纸不会受影响。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        clear_web_storage()
+        self._web_html = ""
+        self._web_url = ""
+        self._web_snapshot_url = ""
+        self._web_cookie = ""
+        self.lbl_web_state.setText("登录状态已清除，请重新打开网页登录。")
+        self._set_test_status("登录状态已清除", ok=True)
+
+    def _on_template_changed(self, _index=0):
+        if self._applying_template:
+            return
+        index = self.combo_template.currentData()
+        if index is None or int(index) < 0:
+            return
+        template = CUSTOM_SOURCE_TEMPLATES[int(index)]["config"]
+        self._applying_template = True
+        try:
+            kind = str(template.get("kind") or "api")
+            self.combo_kind.setCurrentIndex(
+                max(0, self.combo_kind.findData(kind)))
+            self.edit_name.setText(str(template.get("name") or ""))
+            self.edit_url.setText(str(template.get("url") or ""))
+            self.edit_key.clear()
+            mode = str(template.get("key_mode") or "none")
+            if "{api_key}" in str(template.get("url") or ""):
+                mode = "none"
+            self.combo_key_mode.setCurrentIndex(
+                max(0, self.combo_key_mode.findData(mode)))
+            self.edit_key_name.setText(str(template.get("key_name") or ""))
+            self.edit_key_prefix.setText(str(template.get("key_prefix") or ""))
+            self.edit_headers.setPlainText("")
+            self.edit_list_path.setText(str(template.get("list_path") or ""))
+            fields = template.get("fields") or {}
+            self.edit_field_id.setText(str(fields.get("id") or "id"))
+            self.edit_field_title.setText(str(fields.get("title") or "title"))
+            self.edit_field_author.setText(str(fields.get("author") or "author"))
+            self.edit_field_thumb.setText(str(fields.get("thumb") or "thumb"))
+            self.edit_field_full.setText(str(fields.get("full") or "url"))
+            self.edit_field_resolution.setText(
+                str(fields.get("resolution") or "resolution"))
+            self.edit_filter_field.setText(
+                str(template.get("filter_field") or ""))
+            self.edit_filter_value.setText(
+                str(template.get("filter_value") or ""))
+            selectors = template.get("selectors") or {}
+            self.edit_sel_item.setText(str(selectors.get("item") or ""))
+            self.edit_sel_title.setText(str(selectors.get("title") or ""))
+            self.edit_sel_author.setText(str(selectors.get("author") or ""))
+            self.edit_sel_thumb.setText(str(selectors.get("image") or "img"))
+            self.edit_sel_link.setText(str(selectors.get("link") or ""))
+            self.edit_sel_full.setText(str(selectors.get("full") or ""))
+            self.edit_sel_resolution.setText(
+                str(selectors.get("resolution") or ""))
+            self.edit_sel_attr.setText(
+                str(selectors.get("image_attr") or ""))
+            self.spin_count.setValue(int(template.get("count") or 24))
+            self.edit_referer.setText(str(template.get("referer") or ""))
+            self._home_cursor()
+            QTimer.singleShot(0, self._home_cursor)
+            self._web_html = ""
+            self._web_url = ""
+            self._web_snapshot_url = ""
+        finally:
+            self._applying_template = False
+        self.combo_template.setCurrentIndex(0)
+        self._on_key_mode_changed()
+        self._on_kind_changed()
+
+    def _on_key_mode_changed(self, _index=0):
+        mode = str(self.combo_key_mode.currentData() or "none")
+        enabled = mode in ("query", "header")
+        self.edit_key_name.setEnabled(enabled)
+        self.edit_key_prefix.setEnabled(enabled)
+        if not enabled:
+            self.edit_key_name.clear()
+            self.edit_key_prefix.clear()
+        elif mode == "query" and not self.edit_key_name.text().strip():
+            self.edit_key_name.setText("key")
+        elif mode == "header" and not self.edit_key_name.text().strip():
+            self.edit_key_name.setText("Authorization")
+        self._sync_key_rows()
+
+    def _parse_headers(self):
+        headers = {}
+        text = self.edit_headers.toPlainText().strip()
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if ":" not in line:
+                raise ValueError(f"请求头格式不对：{line[:30]}")
+            key, value = line.split(":", 1)
+            key = key.strip()
+            value = value.strip()
+            if key:
+                headers[key] = value
+        return headers
+
+    def done(self, result):
+        """关闭对话框前停掉预览图请求，避免回调写到已销毁的列表。"""
+        self._closing = True
+        for thread in (self._test_thread, self._detect_thread):
+            try:
+                if thread is not None and thread.isRunning():
+                    thread.requestInterruption()
+            except RuntimeError:
+                pass
+        self._stop_preview_thumbs()
+        super().done(result)
+
+    def _stop_preview_thumbs(self):
+        for reply in list(self._preview_replies):
+            try:
+                reply.abort()
+            except RuntimeError:
+                pass
+            reply.deleteLater()
+        self._preview_replies.clear()
+
+    def _preview_base_url(self):
+        base = str(self._web_url or self.edit_url.text() or "").strip()
+        if base and not base.lower().startswith(("http://", "https://")):
+            base = "https://" + base
+        return base
+
+    def _on_preview_reply(self, idx, reply):
+        if self._closing or reply not in self._preview_replies:
+            return
+        self._preview_replies.remove(reply)
+        data = b""
+        try:
+            data = bytes(reply.readAll())
+        except Exception:
+            data = b""
+        reply.deleteLater()
+        if idx < self.preview_list.count() and data:
+            pix = QPixmap()
+            if pix.loadFromData(data):
+                pix = pix.scaled(
+                    QSize(96, 54), Qt.KeepAspectRatioByExpanding,
+                    Qt.SmoothTransformation)
+                self.preview_list.item(idx).setIcon(QIcon(pix))
+                self._preview_loaded += 1
+            else:
+                self._preview_failed += 1
+        else:
+            self._preview_failed += 1
+        self._update_preview_status()
+
+    def _update_preview_status(self):
+        if self._preview_replies:
+            self._set_test_status(
+                f"连接成功，返回 {self._preview_test_count} 张，正在加载预览图…",
+                ok=True)
+            return
+        total = self._preview_test_count
+        if self._preview_loaded:
+            self._set_test_status(
+                f"连接成功，已预览 {self._preview_loaded} 张；确认后点保存", ok=True)
+        elif total:
+            self._set_test_status(
+                f"连接成功，返回 {total} 张；预览图未能加载，保存后可在主窗口查看",
+                ok=True)
+        else:
+            self._set_test_status(
+                "连接成功，但没有解析到图片；可点「自动识别」或检查选择器", ok=False)
+
+    def _build_source(self, validate=True):
+        kind = str(self.combo_kind.currentData() or "api")
+        fields = {
+            "id": self.edit_field_id.text().strip(),
+            "title": self.edit_field_title.text().strip(),
+            "author": self.edit_field_author.text().strip(),
+            "thumb": self.edit_field_thumb.text().strip(),
+            "full": self.edit_field_full.text().strip(),
+            "resolution": self.edit_field_resolution.text().strip(),
+        }
+        if kind == "api" and validate and not fields["full"]:
+            raise ValueError("请填写「原图」字段映射")
+        selectors = {
+            "item": self.edit_sel_item.text().strip(),
+            "title": self.edit_sel_title.text().strip(),
+            "author": self.edit_sel_author.text().strip(),
+            "image": self.edit_sel_thumb.text().strip() or "img",
+            "link": self.edit_sel_link.text().strip(),
+            "full": self.edit_sel_full.text().strip(),
+            "resolution": self.edit_sel_resolution.text().strip(),
+            "image_attr": self.edit_sel_attr.text().strip(),
+        }
+        if kind != "api" and validate and not selectors["item"]:
+            raise ValueError("请填写「列表项选择器」")
+        mode = str(self.combo_key_mode.currentData() or "none")
+        key_name = self.edit_key_name.text().strip()
+        if mode != "none" and validate and not key_name:
+            raise ValueError("请填写 Key 参数名或 Header 名")
+        name = self.edit_name.text().strip()
+        if not validate and not name:
+            name = "临时网页源"
+        url_text = self.edit_url.text().strip()
+        if url_text and not re.match(r'^https?://', url_text, re.I):
+            # 用户经常只粘贴 example.com/list；自动补协议，少一次报错。
+            url_text = 'https://' + url_text
+        source = {
+            "id": str(self.source.get("id") or ""),
+            "name": name,
+            "icon": str(self.source.get("icon") or "globe"),
+            "kind": kind,
+            "url": url_text,
+            "api_key": self.edit_key.text().strip(),
+            "key_mode": mode,
+            "key_name": key_name,
+            "key_prefix": self.edit_key_prefix.text(),
+            "headers": self._parse_headers(),
+            "list_path": self.edit_list_path.text().strip() if kind == "api" else "",
+            "fields": fields if kind == "api" else {
+                "id": "id", "title": "title", "author": "author",
+                "thumb": "thumb", "full": "url", "resolution": "resolution",
+            },
+            "selectors": selectors,
+            "filter_field": (
+                self.edit_filter_field.text().strip() if kind == "api" else ""),
+            "filter_value": (
+                self.edit_filter_value.text().strip() if kind == "api" else ""),
+            "count": int(self.spin_count.value()),
+            "referer": self.edit_referer.text().strip(),
+        }
+        return WallpaperEngine.normalize_custom_source(source)
+
+    def _set_auto_busy(self, busy):
+        if hasattr(self, "btn_auto_detect"):
+            self.btn_auto_detect.setEnabled(not busy)
+        self.btn_test.setEnabled(not busy)
+        if hasattr(self, "btn_save"):
+            self.btn_save.setEnabled(not busy)
+
+    def _auto_detect(self):
+        """用当前 HTML（或已登录页面）自动猜选择器，随后直接预览。"""
+        if self._detect_thread is not None and self._detect_thread.isRunning():
+            return
+        kind = str(self.combo_kind.currentData() or "api")
+        if kind == "api":
+            return
+        if not self.edit_url.text().strip():
+            self._set_test_status("请先填写网页列表地址", ok=False)
+            return
+        try:
+            source = self._build_source(validate=False)
+        except Exception as exc:
+            self._set_test_status(f"无法识别：{exc}", ok=False)
+            return
+        html_text = self._web_html if kind == "web" else ""
+        base_url = self._web_url if kind == "web" else ""
+        if kind == "web" and not html_text:
+            self._set_test_status(
+                "请先点「打开网页 / 登录…」并读取当前页面，再自动识别", ok=False)
+            return
+        self._set_auto_busy(True)
+        self._set_test_status(
+            "正在读取页面并识别卡片…" if not html_text else "正在识别当前页面…",
+            ok=None)
+        self._detect_thread = CustomSourceDetectThread(
+            source, html_text=html_text, base_url=base_url, page=1)
+        _track_custom_source_thread(self._detect_thread)
+        self._detect_thread.done.connect(self._on_detect_done)
+        self._detect_thread.failed.connect(self._on_detect_failed)
+        self._detect_thread.finished.connect(
+            lambda: self._set_auto_busy(False))
+        self._detect_thread.start()
+
+    def _on_detect_done(self, result, html_text, base_url):
+        if self._closing:
+            return
+        selectors = dict(result.get("selectors") or {})
+        self.edit_sel_item.setText(str(selectors.get("item") or ""))
+        self.edit_sel_title.setText(str(selectors.get("title") or ""))
+        self.edit_sel_thumb.setText(str(selectors.get("image") or "img"))
+        self.edit_sel_author.setText(str(selectors.get("author") or ""))
+        self.edit_sel_link.setText(str(selectors.get("link") or ""))
+        self.edit_sel_full.setText(str(selectors.get("full") or ""))
+        self.edit_sel_resolution.setText(
+            str(selectors.get("resolution") or ""))
+        self.edit_sel_attr.setText(str(selectors.get("image_attr") or ""))
+        if (not self.edit_name.text().strip()
+                and str(result.get("name") or "").strip()):
+            self.edit_name.setText(str(result.get("name") or "").strip())
+        if self.spin_count.value() == 24:
+            try:
+                self.spin_count.setValue(int(result.get("count") or 24))
+            except (TypeError, ValueError):
+                pass
+        self._detected_html = str(html_text or "")
+        self._detected_url = str(base_url or "")
+        self._detected_input_url = self.edit_url.text().strip()
+        matched = int(result.get("matches") or 0)
+        try:
+            source = self._build_source()
+            items = WallpaperEngine.parse_custom_html(
+                source, self._detected_html, self._detected_url, count=6)
+            self._on_test_done(items)
+            self._set_test_status(
+                f"已识别 {matched or len(items)} 个卡片，预览成功；确认后点保存",
+                ok=True)
+        except Exception as exc:
+            self._set_test_status(
+                f"识别到 {matched} 个卡片，但预览失败：{exc}；可手动调整选择器",
+                ok=False)
+
+    def _on_detect_failed(self, error):
+        if self._closing:
+            return
+        self.preview_list.clear()
+        self.preview_list.setVisible(False)
+        text = str(error or "未知错误")
+        if "403" in text:
+            text += "；可试「额外请求头」填 Referer: 网页地址，仍有 403 请改用登录网页源"
+        self._set_test_status(
+            f"自动识别失败：{text}；可手动填写「列表项」选择器再测试", ok=False)
+
+
+    def _test_source(self):
+        if self._test_thread is not None and self._test_thread.isRunning():
+            return
+        try:
+            source = self._build_source()
+        except Exception as exc:
+            self._set_test_status(f"无法测试：{exc}", ok=False)
+            return
+        kind = str(source.get("kind") or "api")
+        self._stop_preview_thumbs()
+        self.preview_list.clear()
+        self.preview_list.setVisible(False)
+        if (kind == "html" and self._detected_html
+                and self.edit_url.text().strip() == self._detected_input_url):
+            try:
+                items = WallpaperEngine.parse_custom_html(
+                    source, self._detected_html, self._detected_url, count=6)
+            except Exception as exc:
+                self._set_test_status(
+                    f"解析失败：{exc}；可点「自动识别」重新生成", ok=False)
+                return
+            self._on_test_done(items)
+            return
+        if kind == "web":
+            if not self._web_html:
+                self._set_test_status(
+                    "请先点「打开网页 / 登录…」并读取当前页面", ok=False)
+                return
+            try:
+                items = WallpaperEngine.parse_custom_html(
+                    source, self._web_html, self._web_url, count=6)
+            except Exception as exc:
+                self._set_test_status(
+                    f"解析失败：{exc}；可点「自动识别」重新生成", ok=False)
+                return
+            self._on_test_done(items)
+            return
+        self.btn_test.setEnabled(False)
+        self._set_test_status("正在连接并读取前 6 张…", ok=None)
+        self._test_thread = CustomSourceTestThread(source, count=6)
+        _track_custom_source_thread(self._test_thread)
+        self._test_thread.done.connect(self._on_test_done)
+        self._test_thread.failed.connect(self._on_test_failed)
+        self._test_thread.finished.connect(
+            lambda: self.btn_test.setEnabled(True))
+        self._test_thread.start()
+
+    def _set_test_status(self, text, ok=None):
+        self.lbl_test_status.setText(text)
+        self.lbl_test_status.setToolTip(text)
+        color = "#8f9aab"
+        if ok is True:
+            color = "#4cd7a5"
+        elif ok is False:
+            color = "#ff6b6b"
+        self.lbl_test_status.setStyleSheet(f"color:{color};")
+
+    def _on_test_done(self, items):
+        if self._closing:
+            return
+        items = list(items or [])
+        self._stop_preview_thumbs()
+        self.preview_list.clear()
+        self.preview_list.setVisible(bool(items))
+        self._preview_test_count = len(items)
+        self._preview_loaded = 0
+        self._preview_failed = 0
+        base = self._preview_base_url()
+        kind = str(self.combo_kind.currentData() or "api")
+        for idx, item in enumerate(items):
+            if kind == "web" and not item.get("cookie"):
+                # 登录态图片直接请求会 403；把浏览器里捕获到的 Cookie 带上
+                target = (item.get("full") or item.get("thumb")
+                          or self._web_url or base)
+                cookie = (str(self._web_cookie or "").strip()
+                          or captured_cookie_for(target)
+                          or captured_cookie_for(self._web_url or base))
+                if cookie:
+                    item["cookie"] = cookie
+            title = item.get("title") or "未命名"
+            author = item.get("author") or ""
+            resolution = item.get("resolution") or ""
+            extra = " · ".join(x for x in (author, resolution) if x)
+            row = QListWidgetItem(title)
+            row.setToolTip(
+                title + (f"\n{extra}" if extra else "") +
+                f"\n{self.preview_list.count() + 1} / {len(items)}")
+            self.preview_list.addItem(row)
+            thumb = str(item.get("thumb") or item.get("full") or "").strip()
+            if not thumb:
+                continue
+            if base:
+                thumb = urljoin(base, thumb)
+            request = QNetworkRequest(QUrl(thumb))
+            request.setRawHeader(
+                b"User-Agent",
+                b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            request.setRawHeader(
+                b"Accept", b"image/avif,image/webp,image/*,*/*;q=0.8")
+            if item.get("referer"):
+                request.setRawHeader(
+                    b"Referer", str(item["referer"]).encode("utf-8", "ignore"))
+            elif base:
+                request.setRawHeader(
+                    b"Referer", base.encode("utf-8", "ignore"))
+            if item.get("cookie"):
+                request.setRawHeader(
+                    b"Cookie", str(item["cookie"]).encode("utf-8", "ignore"))
+            reply = self._preview_nam.get(request)
+            reply.finished.connect(
+                lambda r=reply, i=idx: self._on_preview_reply(i, r))
+            self._preview_replies.append(reply)
+
+        if not items:
+            self._set_test_status(
+                "连接成功，但没有解析到图片；可点「自动识别」或检查选择器", ok=False)
+        elif self._preview_replies:
+            self._set_test_status(
+                f"连接成功，返回 {len(items)} 张，正在加载预览图…", ok=True)
+        else:
+            self._set_test_status(
+                f"连接成功，返回 {len(items)} 张（没有缩略图地址）", ok=True)
+
+    def _on_test_failed(self, error):
+        if self._closing:
+            return
+        self.preview_list.clear()
+        self.preview_list.setVisible(False)
+        text = str(error or "未知错误")
+        kind = str(self.combo_kind.currentData() or "api")
+        if kind != "api" and ("选择器" in text or "列表项" in text):
+            text += "；可点「自动识别」重新生成"
+        if "403" in text:
+            text += "；可试「额外请求头」填 Referer: 网页地址，仍有 403 请改用登录网页源"
+        self._set_test_status(f"连接失败：{text}", ok=False)
+
+    def _save_source(self):
+        try:
+            source = self._build_source()
+        except Exception as exc:
+            self._set_test_status(f"保存失败：{exc}", ok=False)
+            return
+        try:
+            self.engine.save_custom_source(source)
+        except Exception as exc:
+            self._set_test_status(f"保存失败：{exc}", ok=False)
+            return
+        self.saved_source_id = source["id"]
+        self.accept()
+
+    def closeEvent(self, event):
+        if self._test_thread is not None and self._test_thread.isRunning():
+            self._test_thread.requestInterruption()
+        super().closeEvent(event)
+
+
 class NavButton(QPushButton):
     """侧栏导航按钮：左侧图标/文字，右侧显示分类数量"""
 
@@ -3925,6 +5326,7 @@ class OnlineSourceRow(QWidget):
 
         self.title_label = QLabel(title)
         self.title_label.setObjectName("sourceTitle")
+        self.title_label.setToolTip(title)
         self.title_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         h.addWidget(self.title_label, 1, Qt.AlignVCenter)
 
@@ -4914,6 +6316,9 @@ class MainWindow(QMainWindow):
         # 启动默认进入「全部壁纸」，在线来源仍常驻在壁纸源区，随时可切换
         self._switch_view("all")
         self._fit_to_screen()
+        smoke_source = os.environ.get("PAPERLY_SMOKE_SOURCE", "").strip()
+        if smoke_source:
+            QTimer.singleShot(300, lambda: self._set_online_source(smoke_source))
 
         if self.engine.auto_rotate:
             self.rotate_timer.start()
@@ -5184,6 +6589,71 @@ class MainWindow(QMainWindow):
         self._refresh_tag_list()
         return side
 
+    def _all_online_sources(self):
+        """内置来源 + 用户自定义来源，统一成侧栏可用的描述。"""
+        sources = [dict(item) for item in ONLINE_SOURCES]
+        for source in getattr(self.engine, "custom_sources", []) or []:
+            try:
+                source_id = str(source.get("id") or "").strip()
+                if not source_id:
+                    continue
+                sources.append({
+                    "key": source_id,
+                    "title": str(source.get("name") or "自定义源")[:18],
+                    "icon": str(source.get("icon") or "globe"),
+                    "categories": False,
+                    "page_size": int(source.get("count") or 24),
+                    "custom": True,
+                })
+            except Exception:
+                continue
+        return sources
+
+    def _online_source_meta(self, key):
+        base = str(key or "").split(":", 1)[0]
+        for source in self._all_online_sources():
+            if source.get("key") == base:
+                return source
+        return None
+
+    def _rebuild_source_rows(self):
+        """自定义源增删后重建侧栏来源行，不重启应用。"""
+        layout = getattr(self, "source_layout", None)
+        if layout is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._source_rows = {}
+        for source in self._all_online_sources():
+            source_type = source["key"]
+            row = OnlineSourceRow(
+                source_type, source["title"], source["icon"],
+                source.get("categories", False))
+            row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            row.clicked.connect(self._on_source_row_clicked)
+            layout.addWidget(row)
+            self._source_rows[source_type] = row
+        layout.addStretch(1)
+        self._refresh_source_list()
+
+    def _reload_custom_sources(self):
+        """设置里添加/编辑/删除自定义源后，同步侧栏和当前在线页。"""
+        valid = {str(s.get("id")) for s in
+                 (getattr(self.engine, "custom_sources", []) or [])}
+        base = self.online_source.split(":", 1)[0]
+        was_custom = base.startswith("custom_")
+        if was_custom and base not in valid:
+            self.online_source = "360:9"
+            base = "360"
+            was_custom = False
+        self._init_source_counts()
+        self._rebuild_source_rows()
+        if self.current_view == "online" and (was_custom or self.online_source.startswith("360:")):
+            self._load_online_wallpapers(force=True)
+
     def _build_online_tools(self):
         """在线来源选项：与下载壁纸并列，常驻显示在壁纸源区域。"""
         wrap = QWidget()
@@ -5212,21 +6682,11 @@ class MainWindow(QMainWindow):
         self.source_box = QWidget()
         self.source_box.setObjectName("sourceListBox")
         self.source_box.setAttribute(Qt.WA_StyledBackground, True)
-        source_layout = QVBoxLayout(self.source_box)
-        source_layout.setContentsMargins(0, 0, 0, 0)
-        source_layout.setSpacing(2)
-        for source in ONLINE_SOURCES:
-            source_type = source["key"]
-            row = OnlineSourceRow(
-                source_type, source["title"], source["icon"],
-                source.get("categories", False))
-            row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            row.clicked.connect(self._on_source_row_clicked)
-            source_layout.addWidget(row)
-            self._source_rows[source_type] = row
-        source_layout.addStretch(1)
+        self.source_layout = QVBoxLayout(self.source_box)
+        self.source_layout.setContentsMargins(0, 0, 0, 0)
+        self.source_layout.setSpacing(2)
         self.source_list.setWidget(self.source_box)
-        self._refresh_source_list()
+        self._rebuild_source_rows()
         v.addWidget(self.source_list)
 
         outer.addWidget(panel)
@@ -5338,6 +6798,14 @@ class MainWindow(QMainWindow):
         bing_count = self._bing_cached_count()
         if bing_count:
             self._source_counts["bing"] = min(bing_count, 32)
+        for source in getattr(self.engine, "custom_sources", []) or []:
+            source_id = str(source.get("id") or "")
+            if source_id:
+                try:
+                    self._source_counts[source_id] = int(
+                        source.get("count") or 24)
+                except (TypeError, ValueError):
+                    self._source_counts[source_id] = 24
 
     @staticmethod
     def _bing_cached_count():
@@ -5525,10 +6993,12 @@ class MainWindow(QMainWindow):
             cid = key.split(":", 1)[1] if ":" in key else "9"
             name = dict(ONLINE_360_CATS).get(cid, "精选")
             return f"360 壁纸 · {name}"
-        meta = ONLINE_SOURCE_MAP.get(base)
+        meta = self._online_source_meta(base)
         return meta["title"] if meta else "在线壁纸"
 
     def _set_online_source(self, key):
+        if not self._online_source_meta(key):
+            key = "360:9"
         changed = key != self.online_source
         if key.startswith("360:"):
             self._last_360_cid = key.split(":", 1)[1] or "9"
@@ -6150,6 +7620,40 @@ QLineEdit#namingInput {{
     border-radius: 7px; padding: 5px 9px; font-size: 11px;
 }}
 QLineEdit#namingInput:focus {{ border-color: {acc_border}; }}
+QDialog#customSourceDialog {{ background: {C_BG}; }}
+QLineEdit#sourceInput {{
+    background: #14181e; color: #dfe5ef; border: 1px solid #232833;
+    border-radius: 7px; padding: 6px 9px; font-size: 11px;
+}}
+QLineEdit#sourceInput:focus {{ border-color: {acc_border}; }}
+QLineEdit#sourceInput:disabled {{ color: #58616f; }}
+QPlainTextEdit#sourceHeaders {{
+    background: #14181e; color: #dfe5ef; border: 1px solid #232833;
+    border-radius: 7px; padding: 5px 8px; font-size: 11px;
+}}
+QPlainTextEdit#sourceHeaders:focus {{ border-color: {acc_border}; }}
+QScrollArea#sourceFormScroll, QWidget#sourceFormHost {{
+    background: transparent; border: none;
+}}
+QListWidget#customSourceList, QListWidget#sourcePreviewList {{
+    background: #14181e; border: 1px solid #232833; border-radius: 9px;
+    padding: 4px; outline: none; color: #aeb8c7; font-size: 11px;
+}}
+QListWidget#customSourceList::item, QListWidget#sourcePreviewList::item {{
+    padding: 6px 8px; border-radius: 6px;
+}}
+QListWidget#customSourceList::item:hover,
+QListWidget#sourcePreviewList::item:hover {{ background: #1d2532; }}
+QListWidget#customSourceList::item:selected {{
+    background: {acc_soft}; color: #e6eaf2;
+}}
+QLabel#sourceStatus {{ font-size: 11px; color: #8f9aab; }}
+QLabel#sourceGuide {{
+    font-size: 11px; color: #9fb0c8; line-height: 1.55;
+    background: rgba(86, 142, 255, 0.08);
+    border: 1px solid rgba(86, 142, 255, 0.18);
+    border-radius: 8px; padding: 8px 10px;
+}}
 QTableWidget#namingTable {{
     background: #14181e; border: 1px solid #232833; border-radius: 10px;
     gridline-color: transparent; color: #dfe5ef; font-size: 12px;
@@ -6326,6 +7830,21 @@ QLabel#rowValue {{ color: #4f5a6b; }}
 QLabel#setPath {{ background: #ffffff; border-color: #dfe4eb; color: #4f5a6b; }}
 QLineEdit#pixabayKey {{ background: #ffffff; color: #1c2230; border-color: #dfe4eb; }}
 QLineEdit#namingInput {{ background: #ffffff; color: #1c2230; border-color: #dfe4eb; }}
+QDialog#customSourceDialog {{ background: #f3f5f8; }}
+QLineEdit#sourceInput {{ background: #ffffff; color: #1c2230; border-color: #dfe4eb; }}
+QLineEdit#sourceInput:disabled {{ color: #9aa4b4; }}
+QPlainTextEdit#sourceHeaders {{ background: #ffffff; color: #1c2230; border-color: #dfe4eb; }}
+QListWidget#customSourceList, QListWidget#sourcePreviewList {{
+    background: #ffffff; color: #4f5a6b; border-color: #e4e8ee;
+}}
+QListWidget#customSourceList::item:hover,
+QListWidget#sourcePreviewList::item:hover {{ background: #f0f3f7; }}
+QListWidget#customSourceList::item:selected {{ background: {acc_soft}; color: #1c2230; }}
+QLabel#sourceStatus {{ color: #6b7686; }}
+QLabel#sourceGuide {{
+    color: #53627a; background: #edf4ff;
+    border-color: #d4e3fb;
+}}
 QTableWidget#namingTable {{
     background: #ffffff; border: 1px solid #e4e8ee; border-radius: 10px;
     gridline-color: transparent; color: #1c2230; font-size: 12px;
@@ -6758,12 +8277,31 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
         self.thumb_container.update()
         self.scroll.viewport().update()
 
+    def _current_custom_source(self):
+        base = self.online_source.split(":", 1)[0]
+        if base.startswith("custom_"):
+            return self.engine.get_custom_source(base)
+        return None
+
+    def _source_referer(self):
+        source = self._current_custom_source()
+        if source:
+            return str(source.get("referer") or "")
+        low = self.online_source.lower()
+        if low.startswith("360") or "qhimg" in low or "qhimgs" in low:
+            return "http://zhuti.360.cn/"
+        return ""
+
     def _online_cache_key(self):
         base = self.online_source.split(":", 1)[0]
         key = self.online_source.replace(":", "_")
         if base == "pixabay":
             api_key = (self.engine.pixabay_api_key or "").strip()
             key += "_" + hashlib.md5(api_key.encode("utf-8")).hexdigest()[:10]
+        elif base.startswith("custom_"):
+            source = self.engine.get_custom_source(base)
+            if source:
+                key += "_" + WallpaperEngine.custom_source_cache_token(source)
         return "v1_" + key
 
     def _append_online_cards(self, items):
@@ -6785,13 +8323,18 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
             self.flow.addWidget(card)
             self._online_cards.append(card)
             self._online_items.append(info)
-            tasks.append((start_idx + offset, thumb))
+            tasks.append((
+                start_idx + offset, thumb, str(info.get("cookie") or "")))
         return tasks
 
     def _start_online_thumb_loader(self, tasks):
         if not tasks:
             return
-        loader = OnlineThumbLoader(tasks)
+        cookie = next(
+            (str(item.get("cookie") or "") for item in self._online_items
+             if item.get("cookie")), "")
+        loader = OnlineThumbLoader(
+            tasks, referer=self._source_referer(), cookie=cookie)
         loader.one.connect(self._on_online_thumb)
         loader.finished.connect(
             lambda l=loader: self._online_thumb_loaders.discard(l))
@@ -6807,7 +8350,9 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
             return
         WallpaperEngine.save_online_list_cache(
             self._online_cache_key(), self._online_page,
-            self._online_exhausted, self._online_items)
+            self._online_exhausted,
+            [{k: v for k, v in item.items() if k != "cookie"}
+             for item in self._online_items])
 
     def _restore_online_cache(self, payload):
         base = self.online_source.split(":", 1)[0]
@@ -6861,11 +8406,13 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
         self._preview_url = None
         base = self.online_source.split(":", 1)[0]
         is_360 = base == "360"
+        custom = self._current_custom_source()
+        is_web = bool(custom and str(custom.get("kind") or "api") == "web")
         if base == "pixabay" and not (self.engine.pixabay_api_key or "").strip():
             self._show_pixabay_key_required()
             return
 
-        if not force:
+        if not force and not is_web:
             cached = WallpaperEngine.load_online_list_cache(
                 self._online_cache_key())
             if cached and self._restore_online_cache(cached):
@@ -6897,9 +8444,26 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
             self._thumb_loader.requestInterruption()
 
         self._online_loading = True
-        self._online_loader = OnlineLoader(
-            source=self.online_source, page=0,
-            pixabay_key=self.engine.pixabay_api_key)
+        if is_web:
+            if not WEB_SOURCE_AVAILABLE or WebSourceLoader is None:
+                self._online_loading = False
+                self._clear_flow()
+                self.scroll.verticalScrollBar().setValue(0)
+                empty = EmptyState(
+                    "网页源不可用",
+                    "当前构建没有 QtWebEngine，请使用含网页源的完整版")
+                empty.setFixedWidth(max(420, self.scroll.viewport().width() - 8))
+                self.flow.addWidget(empty)
+                self.stats_label.setText("当前构建缺少 QtWebEngine")
+                self._sync_flow_height()
+                return
+            self._online_loader = WebSourceLoader(
+                custom, page=1, force=force, parent=self)
+        else:
+            self._online_loader = OnlineLoader(
+                source=self.online_source, page=0,
+                pixabay_key=self.engine.pixabay_api_key,
+                custom_source=custom)
         self._online_loader.done.connect(self._on_online_loaded)
         self._online_loader.failed.connect(self._on_online_failed)
         self._online_loader.start()
@@ -6923,7 +8487,8 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
             self._online_loader.requestInterruption()
         self._online_loader = OnlineLoader(
             source=self.online_source, page=self._online_page,
-            pixabay_key=self.engine.pixabay_api_key)
+            pixabay_key=self.engine.pixabay_api_key,
+            custom_source=self._current_custom_source())
         self._online_loader.done.connect(self._on_online_loaded)
         self._online_loader.failed.connect(self._on_online_failed)
         self._online_loader.start()
@@ -7070,7 +8635,10 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
         os.makedirs(cache_dir, exist_ok=True)
         if not hasattr(self, "_preview_loaders"):
             self._preview_loaders = set()
-        dl = Downloader(url, cache_dir)
+        dl = Downloader(
+            url, cache_dir,
+            referer=(info.get("referer") or self._source_referer()),
+            cookie=info.get("cookie") or "")
         dl.done.connect(lambda p, u=url: self._on_online_preview_ready(u, p))
         dl.failed.connect(lambda reason, u=url: self._on_online_preview_failed(u, reason))
         dl.finished.connect(lambda d=dl: self._preview_loaders.discard(d))
@@ -7168,7 +8736,9 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
 
         if not hasattr(self, "_downloaders"):
             self._downloaders = set()
-        dl = Downloader(url, save_dir)
+        dl = Downloader(url, save_dir,
+                        referer=(info.get("referer") or self._source_referer()),
+                        cookie=info.get("cookie") or "")
         dl.done.connect(lambda p: self._on_download_done(p, url))
         dl.failed.connect(lambda reason: self._on_download_failed(url, reason))
         dl.finished.connect(lambda d=dl: self._downloaders.discard(d))
@@ -7201,6 +8771,11 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
         if src in ('wallhaven', 'pixabay'):
             t = (info.get('title') or '').strip()
             prefix = 'Wallhaven' if src == 'wallhaven' else 'Pixabay'
+            return f"{prefix}·{t}" if t else prefix
+        if src and str(src).startswith('custom_'):
+            meta = self._online_source_meta(str(src))
+            prefix = (meta or {}).get('title') or '自定义'
+            t = (info.get('title') or '').strip()
             return f"{prefix}·{t}" if t else prefix
         return ''
 
@@ -7855,6 +9430,8 @@ def _run_main():
         f"启动 v{APP_VERSION} frozen={bool(getattr(sys, 'frozen', False))} "
         f"exe={sys.executable}")
 
+    # QtWebEngine 要求共享 OpenGL 上下文；必须在 QApplication 之前设置。
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(app_icon())

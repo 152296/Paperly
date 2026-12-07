@@ -1,22 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
-# 唯一发布版：单文件 onefile（生成 dist\Paperly_v1.0.0_portable.exe）
+# 唯一发布版：单文件 onefile（生成 dist\Paperly_v1.1.0_portable.exe）
 
 import os
 
 # 标准体积优化：剔除运行时用不到的 Qt 组件，不改功能与视觉。
-# 界面全部是 QWidget + QPainter，不使用 QML/Quick/PDF/SVG；
+# 界面是 QWidget + QPainter；QtWebEngine 需要 Qml/Quick 运行时，不能剔除。
 # 壁纸格式不含 AVIF/TIFF；翻译只保留中文和英文。
-# opengl32sw 作为备用渲染器保留，兼顾老显卡与远程桌面。
 _EXCLUDE_BINARIES = {
     "qt6pdf.dll",
-    "qt6qml.dll",
-    "qt6qmlmeta.dll",
-    "qt6qmlmodels.dll",
-    "qt6qmlworkerscript.dll",
-    "qt6quick.dll",
-    "qt6quickwidgets.dll",
     "qt6virtualkeyboard.dll",
-    "qt6svg.dll",
     "qtiff.dll",
     "qsvg.dll",
     "qsvgicon.dll",
@@ -24,11 +16,7 @@ _EXCLUDE_BINARIES = {
 }
 _EXCLUDE_BINARY_PREFIXES = ("_avif.",)
 _EXCLUDE_MODULES = [
-    "PySide6.QtQml",
-    "PySide6.QtQuick",
-    "PySide6.QtQuickWidgets",
     "PySide6.QtPdf",
-    "PySide6.QtSvg",
     "PySide6.QtVirtualKeyboard",
     "PIL._avif",
 ]
@@ -46,7 +34,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[('app_icon.ico', '.')],
-    hiddenimports=[],
+    hiddenimports=['bs4', 'soupsieve'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -69,7 +57,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='Paperly_v1.0.0_portable',
+    name='Paperly_v1.1.0_portable',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
