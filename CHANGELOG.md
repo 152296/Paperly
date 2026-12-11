@@ -1,5 +1,22 @@
 # 更新日志
 
+## v1.1.1 — 2026-12-11
+
+修复 Windows 11 24H2 / 25H2 上动态壁纸“挂载成功但只显示第一帧或不显示”的问题。
+
+### 修复
+
+- **25H2 动态壁纸只显示第一帧**：25H2 桌面由 DirectComposition 合成，Qt 的 backing store 在窗口创建后不再被合成。改为保留 QVideoSink 解码，每帧用 GDI `StretchDIBits` 直接写入分层窗口 DC，并调用 `SetLayeredWindowAttributes` 让 DWM 正常合成。
+- **重复发送 0x052C 导致窗口被销毁**：仅在 WorkerW 缺失时发送，已有 WorkerW 时直接复用，避免 Explorer 重建桌面层级、连带销毁已挂载的视频窗口。
+- **高 DPI 下画面只铺左上角**：GDI 绘制改用物理客户区尺寸计算 cover，125% / 150% 缩放下也能边到边铺满。
+- **冻结画面回滚**：播放器持续 5 秒没有输出新帧时自动停止并回滚，避免桌面留下一张冻住的画面。
+- **退出噪音**：停止播放时释放媒体源，减少 `RPC_E_CALL_CANCELED` 日志。
+
+### 发布文件
+
+- `Paperly_v1.1.1_portable.exe`（Windows 10 / 11 单文件便携版）
+- 体积与 SHA256 以本次 GitHub Release 附件说明为准。
+
 ## v1.1.0 — 2026-12-07
 
 自定义壁纸源正式落地：不用写代码，就能把 JSON API、普通 HTML 网页，以及需要登录 / JavaScript 渲染的壁纸站接进朝暮。

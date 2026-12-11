@@ -1,6 +1,6 @@
 # 朝暮 Paperly
 
-![Version](https://img.shields.io/badge/version-1.1.0-4c8dff)
+![Version](https://img.shields.io/badge/version-1.1.1-4c8dff)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -198,7 +198,7 @@ python main.py
 ## 打包
 
 ```powershell
-# 唯一发布版本：生成 dist\Paperly_v1.1.0_portable.exe
+# 唯一发布版本：生成 dist\Paperly_v1.1.1_portable.exe
 python -m PyInstaller --noconfirm --clean Paperly_portable.spec
 ```
 

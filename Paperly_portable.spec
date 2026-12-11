@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-# 唯一发布版：单文件 onefile（生成 dist\Paperly_v1.1.0_portable.exe）
+# 唯一发布版：单文件 onefile（生成 dist\Paperly_v1.1.1_portable.exe）
 
 import os
 
@@ -57,7 +57,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='Paperly_v1.1.0_portable',
+    name='Paperly_v1.1.1_portable',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

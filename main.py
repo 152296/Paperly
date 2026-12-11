@@ -97,7 +97,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 import ui_icons as ic
 from wallpaper_engine import WallpaperEngine, VIDEO_EXTENSIONS, _desktop_bmp_cache  # 先导入以完成旧版迁移
 import video_thumbs as vt
-from video_wallpaper import VideoWallpaperEngine
+from video_wallpaper import VideoWallpaperEngine, warmup_workerw_async
 from wallpaper_host import run_wallpaper_host
 import thumbnail_service as ts
 
@@ -118,7 +118,7 @@ except Exception as _web_exc:  # QtWebEngine 缺失时仍允许使用 API / HTML
     def captured_cookie_for(_url):
         return ""
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 INSTANCE_NAME = "Paperly.MainInstance.v1"
 
 # ---- Win32 无边框窗口所需的常量与结构（模块级缓存，避免每条消息重复 import）----
@@ -6249,6 +6249,7 @@ class MainWindow(QMainWindow):
         self.engine = WallpaperEngine()
         self.engine.scan_images()
         self.video_engine = VideoWallpaperEngine()
+        warmup_workerw_async()
         self.video_engine.set_pause_on_fullscreen(self.engine.pause_video_fullscreen)
         self.video_engine.stateChanged.connect(self._on_video_state_changed)
         self._vthumbs = vt.VideoThumbQueue(self)
@@ -9022,12 +9023,18 @@ QLabel#heroMeta {{ color: #4f5a6b; }}
                     self._set_current_text("动态壁纸 · 已暂停", self.engine.display_name(path))
                     self._set_video_pause_action(True)
             else:
-                QMessageBox.warning(
-                    self, "视频壁纸启用失败",
-                    "内置播放器没能挂到桌面图层上。\n\n"
-                    "常见原因：资源管理器正在重启、或系统禁止了桌面子窗口。\n"
-                    "稍等几秒后重试即可；也可以在设置里关闭「全屏应用时自动暂停」后重试。"
+                detail = self.video_engine.last_error()
+                message = "内置播放器没能挂到桌面图层上。\n\n"
+                if detail:
+                    message += f"原因：{detail}\n\n"
+                message += (
+                    "常见原因：\n"
+                    "· Wallpaper Engine / Lively 等其他动态壁纸软件占用了桌面层，请先退出\n"
+                    "· 资源管理器刚重启或异常，可稍等几秒或重启资源管理器后重试\n"
+                    "· 系统或安全软件限制了桌面子窗口\n\n"
+                    "如果仍失败，请到 GitHub Issues 反馈 Windows 版本、上面的原因和错误现象。"
                 )
+                QMessageBox.warning(self, "视频壁纸启用失败", message)
             return
 
         if self.video_engine.is_playing():

@@ -12,7 +12,9 @@ from PySide6.QtCore import QObject, QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
-from video_wallpaper import NativeVideoWallpaper, WALLPAPER_HOST_NAME
+from video_wallpaper import (
+    NativeVideoWallpaper, WALLPAPER_HOST_NAME, log_video, warmup_workerw_async,
+)
 
 
 class WallpaperHostServer(QObject):
@@ -100,6 +102,7 @@ class WallpaperHostServer(QObject):
             path = str(msg.get("path") or "")
             self.video.set_pause_on_fullscreen(bool(msg.get("pause_fullscreen", True)))
             ok = self.video.play(path)
+            log_video(f"host play ok={ok} error={self.video.last_error()} path={path}")
             self._reply(sock, cmd, ok)
             self._broadcast_state()
         elif cmd == "pause":
@@ -126,6 +129,8 @@ class WallpaperHostServer(QObject):
 def run_wallpaper_host() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    log_video(f"host start pid={os.getpid()}")
+    warmup_workerw_async()
     host = WallpaperHostServer()
     if not host.start():
         return 0
